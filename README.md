@@ -10,6 +10,7 @@ Cihazlar → Firestore (REST, Firebase Auth ile) → `index.html` (GitHub Pages)
 - `firestore.rules` — Firestore güvenlik kuralları (Console'a yapıştırılır)
 - `firmware/esp8266_node/` — ESP8266 (NodeMCU / D1 mini)
 - `firmware/esp01_node/` — ESP-01S (1MB)
+- `firmware/esp8266_test/`, `firmware/esp01_test/` — genel sistem testi sketch'leri
 - `firmware/esp8266.json`, `firmware/esp01.json` — OTA sürüm bildirimi
 
 ## 1) Güvenlik kurulumu (bir kez, Firebase Console)
@@ -44,6 +45,17 @@ save
 4. Cihaz 30 dk içinde bulur; ya da dashboard'da **⟳ Güncelle** (~1 dk).
 
 **Aynı WiFi'dayken (sadece ESP8266):** Arduino IDE → Port → ağ portu, şifre = cihaz şifresi (`dpass`).
+
+## Genel sistem testi
+Cihazı kurmadan/yükledikten sonra tüm zinciri (WiFi, NTP, flash/OTA yeri, DHT, Firebase girişi, Firestore yaz/oku/sil,
+güvenlik kuralları, GitHub OTA erişimi) tek seferde denemek için ayrı test sketch'leri var:
+- `firmware/esp8266_test/` — NodeMCU / D1 mini
+- `firmware/esp01_test/` — ESP-01S (1MB)
+
+Aynı ayarları (EEPROM) kullanır: ana firmware ile bir kez girdiysen tekrar girmen gerekmez. Yükle, Seri Monitör'ü aç
+(115200, Newline); açılışta testler çalışır, `r` = tekrar, `c` = ayar modu, `h` = yardım. Her test `[PASS]/[FAIL]/[WARN]/[SKIP]` basar,
+FAIL satırında ne yapacağını yazar. Test dokümanı `cihazlar/<id>/test/ping` silinir; ana veriye yazılmaz.
+Test bittikten sonra ana firmware'i (`esp8266_node` / `esp01_node`) tekrar yükle.
 
 ## Firestore yapısı
 ```
