@@ -1,0 +1,73 @@
+# src/ altindaki sketch'ler degisince: derle -> .bin + json uret -> firmware/ altina yaz.
+# Cihazlar firmware/*.json dosyasina bakip kendini gunceller. Derleme hata verirse hicbir sey yayinlanmaz.
+name: Derle ve yayinla
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', '.github/workflows/derle.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: derle
+  cancel-in-progress: false
+
+jobs:
+  derle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: arduino-cli kur
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: ESP8266 cekirdegi ve kutuphaneler
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp8266:esp8266@3.1.2
+          arduino-cli lib install "DHT sensor library" "Adafruit Unified Sensor" "LiquidCrystal I2C"
+          arduino-cli lib list
+
+      - name: Kart ayarlarini yazdir (hata ayiklama icin)
+        run: |
+          arduino-cli board details -b esp8266:esp8266:nodemcuv2 | grep -i "flash size" || true
+          arduino-cli board details -b esp8266:esp8266:generic   | grep -i "flash size" || true
+
+      - name: NodeMCU derle
+        run: |
+          arduino-cli compile \
+            --fqbn "esp8266:esp8266:nodemcuv2:eesz=4M2M" \
+            --build-property "build.extra_flags=-DESP8266 -DFW_VERSION=${{ github.run_number }}" \
+            --output-dir out/nodemcu src/portakal_nodemcu
+
+      - name: ESP-01 derle
+        run: |
+          arduino-cli compile \
+            --fqbn "esp8266:esp8266:generic:eesz=1M" \
+            --build-property "build.extra_flags=-DESP8266 -DFW_VERSION=${{ github.run_number }}" \
+            --output-dir out/esp01 src/portakal_esp01
+
+      - name: Boyut kontrolu
+        run: |
+          ls -l out/nodemcu/*.bin out/esp01/*.bin
+          test "$(stat -c%s out/nodemcu/portakal_nodemcu.ino.bin)" -lt 1000000
+          test "$(stat -c%s out/esp01/portakal_esp01.ino.bin)"   -lt 500000
+
+      - name: firmware/ altina yaz
+        run: |
+          mkdir -p firmware
+          B="https://raw.githubusercontent.com/${{ github.repository }}/main/firmware"
+          cp out/nodemcu/portakal_nodemcu.ino.bin firmware/portakal_nodemcu.bin
+          cp out/esp01/portakal_esp01.ino.bin     firmware/portakal_esp01.bin
+          printf '{"version": %s, "url": "%s/portakal_nodemcu.bin"}\n' "${{ github.run_number }}" "$B" > firmware/portakal_nodemcu.json
+          printf '{"version": %s, "url": "%s/portakal_esp01.bin"}\n'   "${{ github.run_number }}" "$B" > firmware/portakal_esp01.json
+          git config user.name  "portakal-bot"
+          git config user.email "portakal-bot@users.noreply.github.com"
+          git add firmware
+          git commit -m "firmware v${{ github.run_number }} [skip ci]" || echo "degisiklik yok"
+          git push
