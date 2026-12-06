@@ -67,7 +67,7 @@
 #define BUZ_SURE          700UL
 #define POT_SURE          25UL
 #define LCD_KONTROL_SURE  5000UL
-#define LCD_REINIT_SURE   180000UL
+#define LCD_REINIT_SURE   30000UL
 #define POT_OLU_BOLGE     12
 #define WIFI_GUC_DBM      10.0f
 
@@ -186,10 +186,15 @@ bool lcdVarMi() {
 }
 
 void i2cKur() {
-  pinMode(SCL_PIN, OUTPUT);
-  for (int i = 0; i < 9; i++) {            // takili kalmis I2C hattini kurtar
-    digitalWrite(SCL_PIN, LOW);  delayMicroseconds(10);
-    digitalWrite(SCL_PIN, HIGH); delayMicroseconds(10);
+  pinMode(SDA_PIN, INPUT_PULLUP);
+  pinMode(SCL_PIN, INPUT_PULLUP);
+  delay(5);
+  if (digitalRead(SDA_PIN) == LOW) {       // SDA takili kalmissa kurtar (normalde hat yuksektir, dokunma)
+    pinMode(SCL_PIN, OUTPUT);
+    for (int i = 0; i < 9; i++) {
+      digitalWrite(SCL_PIN, LOW);  delayMicroseconds(10);
+      digitalWrite(SCL_PIN, HIGH); delayMicroseconds(10);
+    }
   }
   delay(30);
   Wire.begin(SDA_PIN, SCL_PIN);
@@ -203,6 +208,7 @@ void lcdReinit() {
   if (lcd) { delete lcd; lcd = nullptr; }    // adres degismis olabilir, nesneyi yeniden kur
   lcd = new LiquidCrystal_I2C(lcdAdres, 16, 2);
   lcd->init();
+  delay(20);
   lcd->backlight();   // arka isik her zaman acik
 }
 
@@ -608,6 +614,7 @@ void setup() {
 
   isinmaBitti = (ESP.getResetInfoPtr()->reason == REASON_SOFT_RESTART);   // sensor zaten sicak (ornegin OTA sonrasi)
   cfgYukle();
+  delay(500);               // LCD modulu guc oturup hazir olsun (ekran testinde de boyleydi)
   lcdBaslat();
   dht.begin();
 
