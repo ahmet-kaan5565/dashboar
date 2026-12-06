@@ -348,14 +348,14 @@ void ekranGuncelle() {
     return;
   }
   char line0[17], line1[17];
-  char wifiKar = wifiAcik ? 'O' : '-';
+  const char* wifiKar = wifiAcik ? "ON" : "OFF";   // internet durumu
   if (saatHazir()) {
     time_t t = time(nullptr);
     struct tm z;
     localtime_r(&t, &z);
-    snprintf(line0, sizeof line0, "%02d:%02d %02d/%02d %c", z.tm_hour, z.tm_min, z.tm_mday, z.tm_mon + 1, wifiKar);
+    snprintf(line0, sizeof line0, "%02d:%02d %02d/%02d %s", z.tm_hour, z.tm_min, z.tm_mday, z.tm_mon + 1, wifiKar);
   } else {
-    snprintf(line0, sizeof line0, "--:-- --/-- %c", wifiKar);
+    snprintf(line0, sizeof line0, "--:-- --/-- %s", wifiKar);
   }
   // E = ESP-01'e ACK alindi, ! = son paket ulasmadi, - = ESP-01 ayarsiz/henuz yok
   char esp = !cfg.espVar ? '-' : (sonDurum == 1 ? 'E' : (sonDurum == 2 ? '!' : '-'));
