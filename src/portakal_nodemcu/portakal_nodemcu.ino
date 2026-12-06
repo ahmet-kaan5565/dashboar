@@ -216,10 +216,11 @@ void lcdBaslat() {
   lcdReinit();
   lcd->clear();
   lcdSaglam = lcdVarMi();
+  DBG("[LCD] adres 0x%02X, yanit %s\n", lcdAdres, lcdSaglam ? "VAR" : "YOK");
 }
 
 void lcdYaz(int sat, String s) {
-  if (!lcd || !lcdSaglam) return;
+  if (!lcd) return;      // ekran yoksa yazma denemesi zararsiz (NACK); bayrak yuzunden susmasin
   while ((int)s.length() < 16) s += " ";
   lcd->setCursor(0, sat);
   lcd->print(s.substring(0, 16));
@@ -467,7 +468,7 @@ void otaKontrol() {
 
 // ---------------- seri komutlar ----------------
 void yardim() {
-  Serial.println(F("Komutlar: yardim | durum | mac | ssid <ad> | sifre <sifre> | esp01 <MAC> | kaydet | ota | gaztest | sifirla"));
+  Serial.println(F("Komutlar: yardim | durum | mac | ekran | ssid <ad> | sifre <sifre> | esp01 <MAC> | kaydet | ota | gaztest | sifirla"));
 }
 
 void durum() {
@@ -499,6 +500,11 @@ void komut(String s) {
   if (k == "yardim" || k == "help") yardim();
   else if (k == "durum" || k == "goster") durum();
   else if (k == "mac") Serial.println(WiFi.macAddress());
+  else if (k == "ekran") {
+    lcdReinit(); lcdSaglam = lcdVarMi();
+    lcdYaz(0, "EKRAN TESTI"); lcdYaz(1, "adres 0x" + String(lcdAdres, HEX));
+    Serial.printf("[LCD] adres 0x%02X, yanit %s\n", lcdAdres, lcdSaglam ? "VAR" : "YOK");
+  }
   else if (k == "ssid") {
     if (!arg.length() || arg.length() > 32) { Serial.println("HATA: ssid 1-32 karakter"); return; }
     strlcpy(cfg.ssid, arg.c_str(), sizeof cfg.ssid);
