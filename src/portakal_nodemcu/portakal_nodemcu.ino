@@ -67,7 +67,7 @@
 #define BUZ_SURE          700UL
 #define POT_SURE          25UL
 #define LCD_KONTROL_SURE  5000UL
-#define LCD_REINIT_SURE   30000UL
+#define LCD_REINIT_SURE   600000UL     // 10 dk (sadece sigorta; ekran bozulmadikca yeniden baslatma gorunur titreme yapar)
 #define POT_OLU_BOLGE     12
 #define WIFI_GUC_DBM      10.0f
 
@@ -210,6 +210,7 @@ void lcdReinit() {
   lcd->init();
   delay(20);
   lcd->backlight();   // arka isik her zaman acik
+  t_ekran = 0;        // yeniden baslatma ekrani siler; yazi ayni turda geri gelsin
 }
 
 void lcdBaslat() {
