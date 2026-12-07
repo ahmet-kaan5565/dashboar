@@ -75,7 +75,7 @@
 #define TEKRAR_MS         800UL       // ACK gelmezse tekrar araligi
 #define DENEME_PERIYODIK  3
 #define DENEME_ALARM      5
-#define OTA_ILK_MS        (20UL * 1000)      // WiFi baglandiktan ~20 sn sonra ilk kontrol
+#define OTA_ILK_MS        (2UL * 60 * 1000)
 #define OTA_ARALIK_MS     (30UL * 60 * 1000)
 #define VERI_ESKI_MS      (5UL * 60 * 1000)   // DHT 5 dk gecerli okuma vermezse pakette -999
 // =======================================================
@@ -698,7 +698,6 @@ void loop() {
   if (simdi - t_lcdReinit >= LCD_REINIT_SURE) {
     lcdReinit();
     t_lcdReinit = simdi;
-    if (AUTO_OTA && wifiAcik) otaIstek = true;   // ekran yenilenirken guncelleme kontrolu de yapilsin (ekran asagida hemen cizilir)
   }
 
   // Ekran
