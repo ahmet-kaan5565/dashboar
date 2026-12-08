@@ -218,6 +218,12 @@ void onRecv(uint8_t* mac, uint8_t* data, uint8_t len) {
   toplamPaket++;
 }
 
+// NodeMCU her 60 sn paket yollar. Uzun sure hic paket gelmezse (ornegin guncelleme sonrasi radyo takilirsa)
+// once ESP-NOW'u yeniden kur, hala yoksa kendini yeniden baslat. Kutuya erisim olmadigi icin kendi kendini toparlar.
+const unsigned long SESSIZ_YENILE_MS  = 10UL * 60 * 1000;
+const unsigned long SESSIZ_RESTART_MS = 30UL * 60 * 1000;
+unsigned long tYenile = 0;
+
 bool espnowBaslat() {
   if (esp_now_init() != 0) { espnowAcik = false; return false; }
   esp_now_set_self_role(ESP_NOW_ROLE_COMBO);
@@ -322,6 +328,7 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.printf("\n\n== PORTAKAL ESP-01 gateway  fw v%d ==\n", FW_VERSION);
+  Serial.printf("Acilis nedeni: %s\n", ESP.getResetReason().c_str());
 
   otaMumkun = (ESP.getFlashChipRealSize() >= 1048576) && (ESP.getFlashChipSize() >= 1048576);
   cfgYukle();
@@ -359,6 +366,20 @@ void loop() {
     if (now - wifiYokBaslangic > WIFI_RESTART_MS) { Serial.println(F("[WiFi] 5 dk yok, yeniden baslatiliyor")); delay(200); ESP.restart(); }
   } else {
     wifiYokBaslangic = 0;
+  }
+
+  // NodeMCU'dan uzun suredir paket gelmiyorsa radyoyu toparla
+  if (cfg.nodeMacVar && WiFi.status() == WL_CONNECTED) {
+    unsigned long ref = toplamPaket ? sonPaketMs : 0;
+    unsigned long sessiz = now - ref;
+    if (sessiz > SESSIZ_RESTART_MS) {
+      Serial.println(F("[ESP-NOW] 30 dk paket yok, yeniden baslatiliyor")); delay(200); ESP.restart();
+    } else if (sessiz > SESSIZ_YENILE_MS && now - tYenile > SESSIZ_YENILE_MS) {
+      tYenile = now;
+      Serial.println(F("[ESP-NOW] 10 dk paket yok, ESP-NOW yeniden kuruluyor"));
+      esp_now_deinit();
+      if (!espnowBaslat()) Serial.println(F("[ESP-NOW] baslatilamadi!"));
+    }
   }
 
   // OTA zamanlama
