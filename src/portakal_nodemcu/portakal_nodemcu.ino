@@ -418,7 +418,7 @@ void otaIlerleme(int cur, int total) {
   }
 }
 
-void otaKontrol() {
+void otaKontrolIc() {
   if (WiFi.status() != WL_CONNECTED) { DBG("[OTA] WiFi yok\n"); return; }
   if (gazAlarm || tetikSayac > 0) { DBG("[OTA] gaz alarmi/tetik var, ertelendi\n"); return; }
   if (ESP.getMaxFreeBlockSize() < 18000) { DBG("[OTA] heap parcali (%u), atlandi\n", ESP.getMaxFreeBlockSize()); return; }
@@ -471,6 +471,16 @@ void otaKontrol() {
   sonPot = -100;                           // LED pota gore yeniden yazilsin
   espnowKur();
   t_ekran = 0;                             // ekran hemen yenilensin
+}
+
+// HTTPS kontrolunden sonra ESP-NOW radyosu bozulabiliyor ('!' sorunu): her kontrolden sonra yeniden kur.
+void otaKontrol() {
+  otaKontrolIc();
+  if (cfg.espVar && wifiAcik) {
+    inflight = false;
+    espnowKur();
+    DBG("[ESP-NOW] OTA kontrolu sonrasi yeniden kuruldu\n");
+  }
 }
 
 // ---------------- seri komutlar ----------------

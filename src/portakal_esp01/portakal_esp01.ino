@@ -232,6 +232,15 @@ bool espnowBaslat() {
   return true;
 }
 
+void otaKontrolIc();
+// HTTPS kontrolunden sonra ESP-NOW radyosu bozulabiliyor: her kontrolden sonra yeniden kur.
+void otaKontrol() {
+  otaKontrolIc();
+  if (espnowAcik) { esp_now_deinit(); espnowAcik = false; }
+  if (!espnowBaslat()) Serial.println(F("[ESP-NOW] yeniden baslatilamadi"));
+  else Serial.println(F("[ESP-NOW] OTA kontrolu sonrasi yeniden kuruldu"));
+}
+
 void paketYaz() {
   Paket p;
   uint8_t mac[6];
@@ -252,7 +261,7 @@ void paketYaz() {
 // json ornegi: {"version": 2, "url": "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/main/firmware/portakal_esp01.bin"}
 // NOT: GitHub icin TLS sertifikasi DOGRULANMIYOR (ESP-01'de RAM dar). Koruma: sadece sabit GitHub adresinden
 // indirir + surum numarasi. Ileride imzali firmware / sertifika sabitleme eklenebilir.
-void otaKontrol() {
+void otaKontrolIc() {
   if (!otaMumkun) { Serial.println(F("[OTA] atlandi: flash 1MB degil ya da IDE'de 1MB OTA secilmemis")); return; }
   if (WiFi.status() != WL_CONNECTED) { Serial.println(F("[OTA] WiFi yok")); return; }
   if (sonGazMs && millis() - sonGazMs < 10UL * 60 * 1000) { Serial.println(F("[OTA] yakin zamanda gaz alarmi var, ertelendi")); return; }
