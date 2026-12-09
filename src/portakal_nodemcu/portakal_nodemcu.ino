@@ -69,7 +69,7 @@
 #define LCD_KONTROL_SURE  5000UL
 #define LCD_REINIT_SURE   600000UL     // 10 dk (sadece sigorta; ekran bozulmadikca yeniden baslatma gorunur titreme yapar)
 #define POT_OLU_BOLGE     12
-#define WIFI_GUC_DBM      10.0f
+#define WIFI_GUC_DBM      17.0f     // 10 dBm ESP-NOW paketini ESP-01'e ulastiramiyordu; 20.5 max
 
 #define PERIYODIK_MS      60000UL     // ESP-01'e periyodik paket
 #define TEKRAR_MS         800UL       // ACK gelmezse tekrar araligi
@@ -588,7 +588,7 @@ void wifiIsle(unsigned long simdi) {
     wifiAcik = bagli;
     if (bagli) {
       wifiBackoff = 10000;
-      WiFi.setSleepMode(WIFI_MODEM_SLEEP);
+      WiFi.setSleepMode(WIFI_NONE_SLEEP);   // modem uykusunda ESP-NOW ACK'leri kacabiliyor
       WiFi.setOutputPower(WIFI_GUC_DBM);
       configTime(3 * 3600, 0, "pool.ntp.org", "time.google.com", "time.windows.com");   // TR = UTC+3
       DBG("[WiFi] baglandi: IP %s kanal %d RSSI %d\n", WiFi.localIP().toString().c_str(), WiFi.channel(), WiFi.RSSI());

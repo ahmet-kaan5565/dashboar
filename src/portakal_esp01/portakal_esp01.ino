@@ -144,6 +144,8 @@ void goster() {
   Serial.printf("Flash        : gercek %u KB, ayarli %u KB, OTA %s\n",
                 ESP.getFlashChipRealSize() / 1024, ESP.getFlashChipSize() / 1024, otaMumkun ? "VAR" : "YOK");
   Serial.printf("Bos heap     : %u bayt\n", ESP.getFreeHeap());
+  Serial.printf("WiFi         : %s, kanal %d, RSSI %d\n", WiFi.status() == WL_CONNECTED ? "bagli" : "YOK", WiFi.channel(), WiFi.RSSI());
+  Serial.printf("ESP-NOW      : %s, alinan paket %u, reddedilen %u\n", espnowAcik ? "acik" : "KAPALI", (unsigned)toplamPaket, (unsigned)reddedilen);
 }
 
 void komut(String s) {
