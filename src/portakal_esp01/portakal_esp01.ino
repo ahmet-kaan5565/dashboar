@@ -89,6 +89,7 @@ volatile uint32_t sonPaketMs = 0;
 volatile uint32_t sonGazMs = 0;       // en son gaz=1 paketinin zamani (0 = hic gelmedi)
 volatile uint32_t toplamPaket = 0;
 volatile uint32_t reddedilen = 0;
+volatile uint32_t kabloPaket = 0, kabloBozuk = 0;   // kablo hattindan gelen gecerli / bozuk cerceve
 
 bool otaMumkun = false;
 bool espnowAcik = false;
@@ -229,7 +230,6 @@ void onRecv(uint8_t* mac, uint8_t* data, uint8_t len) {
 // ---------- KABLO (NodeMCU'dan seri hat) ----------
 // Cerceve:  $P,tur,sic*10,nem*10,gaz,calisma,sayac*HH     (HH = '$' ile '*' arasinin XOR'u, 16'lik)
 // Onay:     $A,sayac*HH  (paket kuyruga alinir alinmaz; internet yuklemesini beklemez)
-volatile uint32_t kabloPaket = 0, kabloBozuk = 0;
 uint16_t sonKabloSayac = 0;
 unsigned long sonKabloMs = 0;
 bool kabloVarMi = false;
