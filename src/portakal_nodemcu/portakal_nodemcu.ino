@@ -149,7 +149,7 @@ unsigned long t_espDene = 0;
 
 String satir;
 
-SoftwareSerial kablo(KABLO_RX, KABLO_TX, false, 128);   // 'link' adi sistem fonksiyonuyla cakisir
+SoftwareSerial kablo;   // 'link' adi sistem fonksiyonuyla cakisir; pinler setup'ta begin() ile verilir
 String kabloSatir;
 
 // ---------- yardimcilar ----------
@@ -686,7 +686,7 @@ void setup() {
   delay(500);               // LCD modulu guc oturup hazir olsun (ekran testinde de boyleydi)
   lcdBaslat();
   dht.begin();
-  kablo.begin(KABLO_BAUD);
+  kablo.begin(KABLO_BAUD, SWSERIAL_8N1, KABLO_RX, KABLO_TX, false, 128);   // 128 bayt alma tamponu
 
   lcdYaz(0, "PORTAKAL v3");
   lcdYaz(1, "fw " + String(FW_VERSION));
