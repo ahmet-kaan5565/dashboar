@@ -17,7 +17,7 @@
  *   Flash Mode: DOUT
  * Ek kutuphane gerekmez (hepsi esp8266 cekirdeginde).
  *
- * WiFi bilgileri KODDA DEGIL, cihazin flash'inda saklanir (repo public!). Seri Monitor (115200, Newline):
+ * WiFi bilgileri KODDA DEGIL, cihazin flash'inda saklanir. Seri Monitor (9600, Newline):
  *   yardim                      komutlari listeler
  *   ssid <wifi adi>             ornek: ssid EvWifi
  *   sifre <wifi sifresi>
@@ -47,6 +47,7 @@
 #define OTA_JSON_URL    "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/main/firmware/portakal_esp01.json"
 #define OTA_URL_ONEKI   "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/"   // baska yerden indirmeyi engeller
 #define AUTO_OTA        1     // 0 = sadece `ota` komutuyla
+#define SERI_BAUD       9600  // NodeMCU ile KABLO hatti (RX/TX) ve Seri Monitor ayni hizda: 9600. NodeMCU'daki KABLO_BAUD ile ayni olmali.
 #define LED_PIN         2     // ESP-01S mavi LED (GPIO2, LOW = yanik). Siyah ESP-01'de LED yok, zararsiz.
 
 const unsigned long OTA_ILK_MS     = 45UL * 1000;          // acilistan ~45 sn sonra ilk kontrol
@@ -145,6 +146,7 @@ void goster() {
                 ESP.getFlashChipRealSize() / 1024, ESP.getFlashChipSize() / 1024, otaMumkun ? "VAR" : "YOK");
   Serial.printf("Bos heap     : %u bayt\n", ESP.getFreeHeap());
   Serial.printf("WiFi         : %s, kanal %d, RSSI %d\n", WiFi.status() == WL_CONNECTED ? "bagli" : "YOK", WiFi.channel(), WiFi.RSSI());
+  Serial.printf("KABLO         : paket %u, bozuk %u, baud %d\n", (unsigned)kabloPaket, (unsigned)kabloBozuk, SERI_BAUD);
   Serial.printf("ESP-NOW      : %s, alinan paket %u, reddedilen %u\n", espnowAcik ? "acik" : "KAPALI", (unsigned)toplamPaket, (unsigned)reddedilen);
 }
 
@@ -197,19 +199,14 @@ void seriOku() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\r') continue;
-    if (c == '\n') { komut(satir); satir = ""; }
+    if (c == '\n') { if (satir.startsWith("$P,")) kabloPaketiIsle(satir); else komut(satir); satir = ""; }
     else if (satir.length() < 120) satir += c;
   }
 }
 
 // ---------- ESP-NOW ----------
 // SDK gorevinde calisir: sadece kopyala, agir is yapma.
-void onRecv(uint8_t* mac, uint8_t* data, uint8_t len) {
-  if (len != sizeof(Paket)) { reddedilen++; return; }
-  if (cfg.nodeMacVar && memcmp(mac, cfg.nodeMac, 6) != 0) { reddedilen++; return; }
-  Paket p;
-  memcpy(&p, data, sizeof p);
-  if (p.surum != 1 || p.tur > 1) { reddedilen++; return; }
+void kuyrukEkle(const Paket& p, const uint8_t* mac) {
   uint8_t sonraki = (qYaz + 1) % KUYRUK;
   if (sonraki == qOku) qOku = (qOku + 1) % KUYRUK;   // dolduysa en eskiyi at
   kuyruk[qYaz].p = p;
@@ -218,6 +215,54 @@ void onRecv(uint8_t* mac, uint8_t* data, uint8_t len) {
   sonPaketMs = millis();
   if (p.gaz) sonGazMs = millis() ? millis() : 1;
   toplamPaket++;
+}
+
+void onRecv(uint8_t* mac, uint8_t* data, uint8_t len) {
+  if (len != sizeof(Paket)) { reddedilen++; return; }
+  if (cfg.nodeMacVar && memcmp(mac, cfg.nodeMac, 6) != 0) { reddedilen++; return; }
+  Paket p;
+  memcpy(&p, data, sizeof p);
+  if (p.surum != 1 || p.tur > 1) { reddedilen++; return; }
+  kuyrukEkle(p, mac);
+}
+
+// ---------- KABLO (NodeMCU'dan seri hat) ----------
+// Cerceve:  $P,tur,sic*10,nem*10,gaz,calisma,sayac*HH     (HH = '$' ile '*' arasinin XOR'u, 16'lik)
+// Onay:     $A,sayac*HH  (paket kuyruga alinir alinmaz; internet yuklemesini beklemez)
+volatile uint32_t kabloPaket = 0, kabloBozuk = 0;
+uint16_t sonKabloSayac = 0;
+unsigned long sonKabloMs = 0;
+bool kabloVarMi = false;
+
+uint8_t xorSum(const char* b, int n) { uint8_t x = 0; for (int i = 0; i < n; i++) x ^= (uint8_t)b[i]; return x; }
+
+void kabloOnay(unsigned int sayac) {
+  char b[24];
+  int n = snprintf(b, sizeof b, "A,%u", sayac);
+  Serial.printf("$%s*%02X\n", b, xorSum(b, n));
+}
+
+void kabloPaketiIsle(const String& s) {
+  int y = s.indexOf('*');
+  if (y < 0 || (int)s.length() < y + 3) { kabloBozuk++; return; }
+  unsigned int hh = 0;
+  if (sscanf(s.c_str() + y + 1, "%x", &hh) != 1 || xorSum(s.c_str() + 1, y - 1) != (uint8_t)hh) { kabloBozuk++; return; }
+  unsigned int tur, gaz, sayac; int s10, n10; unsigned long calisma;
+  if (sscanf(s.c_str() + 3, "%u,%d,%d,%u,%lu,%u", &tur, &s10, &n10, &gaz, &calisma, &sayac) != 6) { kabloBozuk++; return; }
+  if (tur > 1 || gaz > 1 || sayac > 65535) { kabloBozuk++; return; }
+  kabloVarMi = true;
+  kabloOnay(sayac);                                                    // once onayla (tekrar gelen paketi de)
+  unsigned long simdi = millis();
+  if (kabloPaket && sayac == sonKabloSayac && simdi - sonKabloMs < 30000UL) return;   // NodeMCU'nun tekrari: ikinci kez isleme
+  sonKabloSayac = sayac; sonKabloMs = simdi;
+  Paket p;
+  p.surum = 1; p.tur = (uint8_t)tur;
+  p.sicaklik = (s10 <= -9000) ? -999.0f : s10 / 10.0f;
+  p.nem      = (n10 <= -9000) ? -999.0f : n10 / 10.0f;
+  p.gaz = (uint8_t)gaz; p.calisma = (uint32_t)calisma; p.sayac = (uint16_t)sayac;
+  static const uint8_t kabloMac[6] = {0, 0, 0, 0, 0, 0};
+  kuyrukEkle(p, kabloMac);
+  kabloPaket++;
 }
 
 // NodeMCU her 60 sn paket yollar. Uzun sure hic paket gelmezse (ornegin guncelleme sonrasi radyo takilirsa)
@@ -336,7 +381,7 @@ void wifiBaslat() {
 void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, HIGH);
-  Serial.begin(115200);
+  Serial.begin(SERI_BAUD);
   delay(200);
   Serial.printf("\n\n== PORTAKAL ESP-01 gateway  fw v%d ==\n", FW_VERSION);
   Serial.printf("Acilis nedeni: %s\n", ESP.getResetReason().c_str());

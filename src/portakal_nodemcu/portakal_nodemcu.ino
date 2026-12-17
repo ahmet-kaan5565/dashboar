@@ -41,6 +41,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <DHT.h>
 #include <espnow.h>
+#include <SoftwareSerial.h>
 #include <time.h>
 
 // ======================= AYARLAR =======================
@@ -51,6 +52,13 @@
 #define OTA_JSON_URL    "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/main/firmware/portakal_nodemcu.json"
 #define OTA_URL_ONEKI   "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/"
 #define AUTO_OTA        1     // 0 = sadece `ota` komutuyla
+
+// ESP-01'e veri yolu: KABLO (seri hat) ya da ESP-NOW (radyo). ESP-NOW kararsiz kaldigi icin kablo varsayilan.
+//   D3 (TX) -> ESP-01 RX     |     ESP-01 TX -> D4 (RX)     |     GND - GND
+#define ESPNOW_AKTIF    0     // 1 = eski radyo yolu (ESP-NOW), 0 = kablo
+#define KABLO_RX        D4
+#define KABLO_TX        D3
+#define KABLO_BAUD      9600  // ESP-01'deki SERI_BAUD ile ayni olmali (yazilim seri en fazla ~19200 guvenli)
 
 #define DHT_PIN    D5
 #define DHT_TYPE   DHT11
@@ -141,6 +149,9 @@ unsigned long t_espDene = 0;
 
 String satir;
 
+SoftwareSerial kablo(KABLO_RX, KABLO_TX, false, 128);   // 'link' adi sistem fonksiyonuyla cakisir
+String kabloSatir;
+
 // ---------- yardimcilar ----------
 String macStr(const uint8_t* m) {
   char b[18];
@@ -154,6 +165,10 @@ bool macOku(const String& s, uint8_t* out) {
   for (int i = 0; i < 6; i++) { if (b[i] > 255) return false; out[i] = (uint8_t)b[i]; }
   return true;
 }
+
+// Veri yolu hazir mi? Kablo icin WiFi gerekmez, ESP-NOW icin gerekir.
+bool linkVar()    { return ESPNOW_AKTIF ? (cfg.espVar != 0) : true; }
+bool kabloHazir() { return ESPNOW_AKTIF ? (espHazir && wifiAcik) : true; }
 
 bool saatHazir() { return time(nullptr) > 1700000000; }
 bool dhtTaze() { return dhtVar && (millis() - t_dhtGecerli < VERI_ESKI_MS); }
@@ -263,7 +278,7 @@ void onGonderildi(uint8_t* mac, uint8_t durum) {
 }
 
 void espnowKur() {
-  if (!cfg.espVar) { espHazir = false; return; }
+  if (!ESPNOW_AKTIF || !cfg.espVar) { espHazir = false; return; }
   if (espHazir) { esp_now_deinit(); espHazir = false; }
   if (esp_now_init() != 0) { DBG("[ESP-NOW] baslatilamadi\n"); return; }
   esp_now_set_self_role(ESP_NOW_ROLE_CONTROLLER);
@@ -279,6 +294,44 @@ void espnowKur() {
   DBG("[ESP-NOW] hazir, hedef %s, kanal %u\n", macStr(cfg.espMac).c_str(), kanal);
 }
 
+// Kablo cercevesi (duz yazi, bir satir):  $P,tur,sic*10,nem*10,gaz,calisma,sayac*HH
+//   HH = '$' ile '*' arasindaki karakterlerin XOR'u (16'lik). -999 gecersiz olcum -> -9990.
+uint8_t xorSum(const char* b, int n) { uint8_t x = 0; for (int i = 0; i < n; i++) x ^= (uint8_t)b[i]; return x; }
+
+void kabloGonder(const Paket& p) {
+  char b[72];
+  int s10 = (p.sicaklik < -900) ? -9990 : (int)lroundf(p.sicaklik * 10.0f);
+  int n10 = (p.nem < -900) ? -9990 : (int)lroundf(p.nem * 10.0f);
+  int n = snprintf(b, sizeof b, "P,%u,%d,%d,%u,%lu,%u", p.tur, s10, n10, p.gaz, (unsigned long)p.calisma, p.sayac);
+  if (n <= 0 || n >= (int)sizeof b) return;
+  kablo.printf("$%s*%02X\n", b, xorSum(b, n));
+  inflight = false;                      // kablo geri cagri vermez, onay $A satiriyla gelir
+}
+
+// ESP-01'den gelen onay:  $A,sayac*HH
+void kabloSatirIsle(const String& s) {
+  if (!s.startsWith("$A,")) return;      // ESP-01'in log satirlarini yoksay
+  int y = s.indexOf('*');
+  if (y < 0 || (int)s.length() < y + 3) return;
+  unsigned int hh = 0;
+  if (sscanf(s.c_str() + y + 1, "%x", &hh) != 1) return;
+  if (xorSum(s.c_str() + 1, y - 1) != (uint8_t)hh) return;
+  unsigned int sayac = 0;
+  if (sscanf(s.c_str() + 3, "%u", &sayac) != 1) return;
+  if (gnd.aktif && sayac == gnd.sayac) ackGeldi = true;              // beklenen onay
+  else if (!gnd.aktif && sayac == gnd.sayac) sonDurum = 1;           // gec gelen onay ('!' ise duzelt)
+}
+
+void kabloOku() {
+  while (kablo.available()) {
+    char c = kablo.read();
+    if (c == '\r') continue;
+    if (c == '\n') { kabloSatirIsle(kabloSatir); kabloSatir = ""; }
+    else if (kabloSatir.length() < 60) kabloSatir += c;
+    else kabloSatir = "";                // cok uzun: cop veri, at
+  }
+}
+
 void paketGonder() {
   Paket p;
   p.surum = 1;
@@ -289,14 +342,18 @@ void paketGonder() {
   p.gaz      = gnd.gaz;            // istek anindaki deger (tekrarlarda degismez)
   p.calisma  = millis() / 1000;
   p.sayac    = gnd.sayac;
+#if ESPNOW_AKTIF
   inflight = true;
   if (esp_now_send(cfg.espMac, (uint8_t*)&p, sizeof p) != 0) inflight = false;
+#else
+  kabloGonder(p);
+#endif
 }
 
 // Yeni bir mantiksal paket iste. Aktif alarmin bekleyen paketi periyodik paketle ezilmez;
 // alarm bitis paketi (tur 0, gaz 0) bekleyen alarm paketinin yerine gecer.
 void gonderIstek(uint8_t tur) {
-  if (!cfg.espVar) return;
+  if (!linkVar()) return;
   if (gnd.aktif && gnd.tur == 1 && tur == 0 && gazAlarm) return;
   gnd.aktif = true;
   gnd.tur = tur;
@@ -321,7 +378,7 @@ void gonderIsle(unsigned long simdi) {
     return;
   }
   bool alarmPaketi = (gnd.tur == 1);
-  if (!espHazir || !wifiAcik) {
+  if (!kabloHazir()) {
     if (!alarmPaketi) { gnd.aktif = false; sonDurum = 2; }
     return;
   }
@@ -358,7 +415,7 @@ void ekranGuncelle() {
     snprintf(line0, sizeof line0, "--:-- --/-- %s", wifiKar);
   }
   // E = ESP-01'e ACK alindi, ! = son paket ulasmadi, - = ESP-01 ayarsiz/henuz yok
-  char esp = !cfg.espVar ? '-' : (sonDurum == 1 ? 'E' : (sonDurum == 2 ? '!' : '-'));
+  char esp = !linkVar() ? '-' : (sonDurum == 1 ? 'E' : (sonDurum == 2 ? '!' : '-'));
   char sic[12], nm[8];
   if (dhtTaze()) { snprintf(sic, sizeof sic, "%.1fC", sicaklik); snprintf(nm, sizeof nm, "%d%%", (int)nem); }
   else        { snprintf(sic, sizeof sic, "--.-C"); snprintf(nm, sizeof nm, "--%%"); }
@@ -476,7 +533,7 @@ void otaKontrolIc() {
 // HTTPS kontrolunden sonra ESP-NOW radyosu bozulabiliyor ('!' sorunu): her kontrolden sonra yeniden kur.
 void otaKontrol() {
   otaKontrolIc();
-  if (cfg.espVar && wifiAcik) {
+  if (ESPNOW_AKTIF && cfg.espVar && wifiAcik) {
     inflight = false;
     espnowKur();
     DBG("[ESP-NOW] OTA kontrolu sonrasi yeniden kuruldu\n");
@@ -496,6 +553,7 @@ void durum() {
   if (wifiAcik) Serial.printf("  IP %s  RSSI %d  kanal %d", WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
   Serial.println();
   Serial.printf("ESP-01 MAC  : %s\n", cfg.espVar ? macStr(cfg.espMac).c_str() : "(ayarsiz)");
+  Serial.printf("ESP-01 yolu  : %s\n", ESPNOW_AKTIF ? "ESP-NOW (radyo)" : "KABLO (D3 TX, D4 RX)");
   Serial.printf("ESP-NOW     : %s, son durum %s\n", espHazir ? "hazir" : "kapali",
                 sonDurum == 1 ? "ACK alindi" : (sonDurum == 2 ? "ULASMADI" : "henuz paket yok"));
   Serial.printf("Kendi MAC   : %s\n", WiFi.macAddress().c_str());
@@ -628,6 +686,7 @@ void setup() {
   delay(500);               // LCD modulu guc oturup hazir olsun (ekran testinde de boyleydi)
   lcdBaslat();
   dht.begin();
+  kablo.begin(KABLO_BAUD);
 
   lcdYaz(0, "PORTAKAL v3");
   lcdYaz(1, "fw " + String(FW_VERSION));
@@ -645,6 +704,7 @@ void setup() {
 void loop() {
   unsigned long simdi = millis();
   seriOku();
+  kabloOku();
   wifiIsle(simdi);
 
   // Gaz sensoru + buzzer
@@ -684,12 +744,12 @@ void loop() {
   }
 
   // ESP-01'e periyodik paket + tekrar mantigi
-  if (espHazir && wifiAcik && simdi - t_periyodik >= PERIYODIK_MS) {
+  if (kabloHazir() && simdi - t_periyodik >= PERIYODIK_MS) {
     t_periyodik = simdi;
     gonderIstek(0);
   }
   gonderIsle(simdi);
-  if (cfg.espVar && wifiAcik && !espHazir && simdi - t_espDene >= 10000UL) {   // kurulamadiysa tekrar dene
+  if (ESPNOW_AKTIF && cfg.espVar && wifiAcik && !espHazir && simdi - t_espDene >= 10000UL) {   // kurulamadiysa tekrar dene
     t_espDene = simdi;
     espnowKur();
   }
