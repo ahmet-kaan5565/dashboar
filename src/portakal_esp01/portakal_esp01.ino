@@ -200,7 +200,7 @@ void seriOku() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\r') continue;
-    if (c == '\n') { if (satir.startsWith("$P,")) kabloPaketiIsle(satir); else komut(satir); satir = ""; }
+    if (c == '\n') { int pi = satir.indexOf("$P,"); if (pi >= 0) kabloPaketiIsle(satir.substring(pi)); else komut(satir); satir = ""; }
     else if (satir.length() < 120) satir += c;
   }
 }
@@ -425,7 +425,7 @@ void loop() {
   }
 
   // NodeMCU'dan uzun suredir paket gelmiyorsa radyoyu toparla
-  if (cfg.nodeMacVar && WiFi.status() == WL_CONNECTED) {
+  if (false && cfg.nodeMacVar && WiFi.status() == WL_CONNECTED) {   // ESP-NOW sessizlik bekcisi: kablo yolunda kapali
     unsigned long ref = toplamPaket ? sonPaketMs : 0;
     unsigned long sessiz = now - ref;
     if (sessiz > SESSIZ_RESTART_MS) {

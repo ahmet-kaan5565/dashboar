@@ -80,8 +80,8 @@
 #define WIFI_GUC_DBM      17.0f     // 10 dBm ESP-NOW paketini ESP-01'e ulastiramiyordu; 20.5 max
 
 #define PERIYODIK_MS      60000UL     // ESP-01'e periyodik paket
-#define TEKRAR_MS         800UL       // ACK gelmezse tekrar araligi
-#define DENEME_PERIYODIK  3
+#define TEKRAR_MS         600UL       // ACK gelmezse tekrar araligi
+#define DENEME_PERIYODIK  5
 #define DENEME_ALARM      5
 #define OTA_ILK_MS        (2UL * 60 * 1000)
 #define OTA_ARALIK_MS     (30UL * 60 * 1000)
@@ -309,15 +309,22 @@ void kabloGonder(const Paket& p) {
 }
 
 // ESP-01'den gelen onay:  $A,sayac*HH
-void kabloSatirIsle(const String& s) {
-  if (!s.startsWith("$A,")) return;      // ESP-01'in log satirlarini yoksay
+unsigned long kBayt = 0, kSatir = 0, kAckOk = 0, kAckKotu = 0;
+
+void kabloSatirIsle(const String& s0) {
+  kSatir++;
+  int basla = s0.indexOf("$A,");          // onundeki cop baytlari at
+  if (basla < 0) return;                 // ESP-01 log satirlarini yoksay
+  String s = s0.substring(basla);
+  DBG("[KABLO] rx: %s\n", s.c_str());
   int y = s.indexOf('*');
-  if (y < 0 || (int)s.length() < y + 3) return;
+  if (y < 0 || (int)s.length() < y + 3) { kAckKotu++; return; }
   unsigned int hh = 0;
-  if (sscanf(s.c_str() + y + 1, "%x", &hh) != 1) return;
-  if (xorSum(s.c_str() + 1, y - 1) != (uint8_t)hh) return;
+  if (sscanf(s.c_str() + y + 1, "%x", &hh) != 1) { kAckKotu++; return; }
+  if (xorSum(s.c_str() + 1, y - 1) != (uint8_t)hh) { kAckKotu++; return; }
   unsigned int sayac = 0;
-  if (sscanf(s.c_str() + 3, "%u", &sayac) != 1) return;
+  if (sscanf(s.c_str() + 3, "%u", &sayac) != 1) { kAckKotu++; return; }
+  kAckOk++;
   if (gnd.aktif && sayac == gnd.sayac) ackGeldi = true;              // beklenen onay
   else if (!gnd.aktif && sayac == gnd.sayac) sonDurum = 1;           // gec gelen onay ('!' ise duzelt)
 }
@@ -325,6 +332,7 @@ void kabloSatirIsle(const String& s) {
 void kabloOku() {
   while (kablo.available()) {
     char c = kablo.read();
+    kBayt++;
     if (c == '\r') continue;
     if (c == '\n') { kabloSatirIsle(kabloSatir); kabloSatir = ""; }
     else if (kabloSatir.length() < 60) kabloSatir += c;
@@ -374,7 +382,7 @@ void gonderIsle(unsigned long simdi) {
     ackGeldi = false;
     gnd.aktif = false;
     sonDurum = 1;
-    DBG("[ESP-NOW] ACK (#%u tur=%u)\n", gnd.sayac, gnd.tur);
+    DBG("[KABLO] ACK (#%u tur=%u)\n", gnd.sayac, gnd.tur);
     return;
   }
   bool alarmPaketi = (gnd.tur == 1);
@@ -388,13 +396,13 @@ void gonderIsle(unsigned long simdi) {
   if (!alarmPaketi && gnd.deneme >= DENEME_PERIYODIK) {
     gnd.aktif = false;
     sonDurum = 2;
-    DBG("[ESP-NOW] ulasmadi (#%u)\n", gnd.sayac);
+    DBG("[KABLO] ulasmadi (#%u)\n", gnd.sayac);
     return;
   }
   paketGonder();
   gnd.deneme++;
   gnd.son = simdi;
-  if (alarmPaketi && gnd.deneme == DENEME_ALARM) { sonDurum = 2; DBG("[ESP-NOW] ALARM paketi henuz ulasmadi, denemeye devam\n"); }
+  if (alarmPaketi && gnd.deneme == DENEME_ALARM) { sonDurum = 2; DBG("[KABLO] ALARM paketi henuz ulasmadi, denemeye devam\n"); }
 }
 
 // ---------------- Ekran ----------------
@@ -554,6 +562,7 @@ void durum() {
   Serial.println();
   Serial.printf("ESP-01 MAC  : %s\n", cfg.espVar ? macStr(cfg.espMac).c_str() : "(ayarsiz)");
   Serial.printf("ESP-01 yolu  : %s\n", ESPNOW_AKTIF ? "ESP-NOW (radyo)" : "KABLO (D3 TX, D4 RX)");
+  Serial.printf("Kablo rx     : bayt %lu satir %lu ack_ok %lu ack_kotu %lu\n", kBayt, kSatir, kAckOk, kAckKotu);
   Serial.printf("ESP-NOW     : %s, son durum %s\n", espHazir ? "hazir" : "kapali",
                 sonDurum == 1 ? "ACK alindi" : (sonDurum == 2 ? "ULASMADI" : "henuz paket yok"));
   Serial.printf("Kendi MAC   : %s\n", WiFi.macAddress().c_str());
