@@ -2,8 +2,8 @@
  * PORTAKAL - ESP-01 gateway
  *
  * Gorevi:
- *   1) NodeMCU'dan ESP-NOW ile gelen paketleri alir (NodeMCU koduyla AYNI Paket yapisi) ve Seri'ye yazar.
- *   2) WiFi'ye baglanir (ESP-NOW icin NodeMCU ile ayni router kanali sart).
+ *   1) NodeMCU'dan KABLOLU seri hatla (9600) gelen paketleri alir, onay ($A) yollar ve Seri'ye yazar.
+ *   2) WiFi'ye baglanir.
  *   3) INTERNETTEN KENDINI GUNCELLER (OTA): GitHub'daki json'da yeni surum varsa .bin'i indirir.
  *
  * Bu surumde Firebase'e yazma YOK (sonraki adim). Once alim + OTA dogrulanir.
@@ -21,7 +21,6 @@
  *   yardim                      komutlari listeler
  *   ssid <wifi adi>             ornek: ssid EvWifi
  *   sifre <wifi sifresi>
- *   nodemcu AA:BB:CC:DD:EE:FF   (onerilir) sadece bu MAC'ten gelen paketleri kabul et
  *   kaydet                      ayarlari yazar ve yeniden baslatir
  *   goster | mac | ota | sifirla
  *
@@ -38,7 +37,6 @@
 #include <ESP8266httpUpdate.h>
 #include <WiFiClientSecureBearSSL.h>
 #include <EEPROM.h>
-#include <espnow.h>
 
 // ======================= AYARLAR =======================
 #ifndef FW_VERSION
@@ -72,8 +70,8 @@ struct Cfg {
   uint32_t magic;
   char     ssid[33];
   char     pass[64];
-  uint8_t  nodeMacVar;
-  uint8_t  nodeMac[6];
+  uint8_t  nodeMacVar;   // KULLANILMIYOR (eski ESP-NOW); EEPROM duzeni bozulmasin diye duruyor
+  uint8_t  nodeMac[6];   // KULLANILMIYOR
 };
 const uint32_t CFG_MAGIC = 0x504F5254;   // "PORT"
 Cfg cfg;
@@ -88,11 +86,9 @@ volatile uint8_t  qYaz = 0, qOku = 0;
 volatile uint32_t sonPaketMs = 0;
 volatile uint32_t sonGazMs = 0;       // en son gaz=1 paketinin zamani (0 = hic gelmedi)
 volatile uint32_t toplamPaket = 0;
-volatile uint32_t reddedilen = 0;
 volatile uint32_t kabloPaket = 0, kabloBozuk = 0;   // kablo hattindan gelen gecerli / bozuk cerceve
 
 bool otaMumkun = false;
-bool espnowAcik = false;
 unsigned long tDurum = 0, tOta = 0, ledSondurMs = 0, wifiYokBaslangic = 0;
 bool otaIlkYapildi = false;
 bool otaIstek = false;
@@ -134,21 +130,19 @@ void cfgKaydet() {
 }
 
 void yardim() {
-  Serial.println(F("Komutlar: yardim | goster | mac | ssid <ad> | sifre <sifre> | nodemcu <MAC> | kaydet | ota | sifirla"));
+  Serial.println(F("Komutlar: yardim | goster | mac | ssid <ad> | sifre <sifre> | kaydet | ota | sifirla"));
 }
 
 void goster() {
   Serial.printf("Surum        : %d\n", FW_VERSION);
   Serial.printf("WiFi adi     : %s\n", cfg.ssid[0] ? cfg.ssid : "(yok)");
   Serial.printf("WiFi sifre   : %s\n", cfg.pass[0] ? "ayarli" : "(yok)");
-  Serial.printf("NodeMCU MAC  : %s\n", cfg.nodeMacVar ? macStr(cfg.nodeMac).c_str() : "(ayarsiz: her MAC kabul edilir)");
   Serial.printf("Kendi MAC    : %s\n", WiFi.macAddress().c_str());
   Serial.printf("Flash        : gercek %u KB, ayarli %u KB, OTA %s\n",
                 ESP.getFlashChipRealSize() / 1024, ESP.getFlashChipSize() / 1024, otaMumkun ? "VAR" : "YOK");
   Serial.printf("Bos heap     : %u bayt\n", ESP.getFreeHeap());
   Serial.printf("WiFi         : %s, kanal %d, RSSI %d\n", WiFi.status() == WL_CONNECTED ? "bagli" : "YOK", WiFi.channel(), WiFi.RSSI());
   Serial.printf("KABLO         : paket %u, bozuk %u, baud %d\n", (unsigned)kabloPaket, (unsigned)kabloBozuk, SERI_BAUD);
-  Serial.printf("ESP-NOW      : %s, alinan paket %u, reddedilen %u\n", espnowAcik ? "acik" : "KAPALI", (unsigned)toplamPaket, (unsigned)reddedilen);
 }
 
 void komut(String s) {
@@ -170,11 +164,6 @@ void komut(String s) {
   } else if (k == "sifre") {
     if (arg.length() > 63) { Serial.println("HATA: sifre en fazla 63 karakter"); return; }
     strlcpy(cfg.pass, arg.c_str(), sizeof cfg.pass);
-    Serial.println("tamam, 'kaydet' yazmayi unutma");
-  } else if (k == "nodemcu") {
-    if (arg == "-" || arg == "yok") { cfg.nodeMacVar = 0; Serial.println("MAC filtresi kapatildi"); return; }
-    if (!macOku(arg, cfg.nodeMac)) { Serial.println("HATA: bicim AA:BB:CC:DD:EE:FF"); return; }
-    cfg.nodeMacVar = 1;
     Serial.println("tamam, 'kaydet' yazmayi unutma");
   } else if (k == "kaydet") {
     cfgKaydet();
@@ -205,8 +194,7 @@ void seriOku() {
   }
 }
 
-// ---------- ESP-NOW ----------
-// SDK gorevinde calisir: sadece kopyala, agir is yapma.
+// ---------- paket kuyrugu ----------
 void kuyrukEkle(const Paket& p, const uint8_t* mac) {
   uint8_t sonraki = (qYaz + 1) % KUYRUK;
   if (sonraki == qOku) qOku = (qOku + 1) % KUYRUK;   // dolduysa en eskiyi at
@@ -216,15 +204,6 @@ void kuyrukEkle(const Paket& p, const uint8_t* mac) {
   sonPaketMs = millis();
   if (p.gaz) sonGazMs = millis() ? millis() : 1;
   toplamPaket++;
-}
-
-void onRecv(uint8_t* mac, uint8_t* data, uint8_t len) {
-  if (len != sizeof(Paket)) { reddedilen++; return; }
-  if (cfg.nodeMacVar && memcmp(mac, cfg.nodeMac, 6) != 0) { reddedilen++; return; }
-  Paket p;
-  memcpy(&p, data, sizeof p);
-  if (p.surum != 1 || p.tur > 1) { reddedilen++; return; }
-  kuyrukEkle(p, mac);
 }
 
 // ---------- KABLO (NodeMCU'dan seri hat) ----------
@@ -265,29 +244,6 @@ void kabloPaketiIsle(const String& s) {
   kabloPaket++;
 }
 
-// NodeMCU her 60 sn paket yollar. Uzun sure hic paket gelmezse (ornegin guncelleme sonrasi radyo takilirsa)
-// once ESP-NOW'u yeniden kur, hala yoksa kendini yeniden baslat. Kutuya erisim olmadigi icin kendi kendini toparlar.
-const unsigned long SESSIZ_YENILE_MS  = 10UL * 60 * 1000;
-const unsigned long SESSIZ_RESTART_MS = 30UL * 60 * 1000;
-unsigned long tYenile = 0;
-
-bool espnowBaslat() {
-  if (esp_now_init() != 0) { espnowAcik = false; return false; }
-  esp_now_set_self_role(ESP_NOW_ROLE_COMBO);
-  esp_now_register_recv_cb(onRecv);
-  espnowAcik = true;
-  return true;
-}
-
-void otaKontrolIc();
-// HTTPS kontrolunden sonra ESP-NOW radyosu bozulabiliyor: her kontrolden sonra yeniden kur.
-void otaKontrol() {
-  otaKontrolIc();
-  if (espnowAcik) { esp_now_deinit(); espnowAcik = false; }
-  if (!espnowBaslat()) Serial.println(F("[ESP-NOW] yeniden baslatilamadi"));
-  else Serial.println(F("[ESP-NOW] OTA kontrolu sonrasi yeniden kuruldu"));
-}
-
 void paketYaz() {
   Paket p;
   uint8_t mac[6];
@@ -308,7 +264,7 @@ void paketYaz() {
 // json ornegi: {"version": 2, "url": "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/main/firmware/portakal_esp01.bin"}
 // NOT: GitHub icin TLS sertifikasi DOGRULANMIYOR (ESP-01'de RAM dar). Koruma: sadece sabit GitHub adresinden
 // indirir + surum numarasi. Ileride imzali firmware / sertifika sabitleme eklenebilir.
-void otaKontrolIc() {
+void otaKontrol() {
   if (!otaMumkun) { Serial.println(F("[OTA] atlandi: flash 1MB degil ya da IDE'de 1MB OTA secilmemis")); return; }
   if (WiFi.status() != WL_CONNECTED) { Serial.println(F("[OTA] WiFi yok")); return; }
   if (sonGazMs && millis() - sonGazMs < 10UL * 60 * 1000) { Serial.println(F("[OTA] yakin zamanda gaz alarmi var, ertelendi")); return; }
@@ -342,7 +298,6 @@ void otaKontrolIc() {
   if (uzakSurum <= FW_VERSION) return;
 
   Serial.println("[OTA] yeni surum indiriliyor: " + binUrl);
-  if (espnowAcik) { esp_now_deinit(); espnowAcik = false; }   // RAM bosalt
 
   BearSSL::WiFiClientSecure client;
   client.setInsecure();
@@ -354,13 +309,12 @@ void otaKontrolIc() {
     Serial.printf("[OTA] HATA (%d): %s\n", ESPhttpUpdate.getLastError(), ESPhttpUpdate.getLastErrorString().c_str());
   else
     Serial.println(F("[OTA] guncelleme yok"));
-  if (!espnowBaslat()) Serial.println(F("[ESP-NOW] yeniden baslatilamadi"));
 }
 
 // ---------- WiFi ----------
 void wifiBaslat() {
   WiFi.mode(WIFI_STA);
-  WiFi.setSleepMode(WIFI_NONE_SLEEP);   // alici radyo hep acik, ESP-NOW paketleri kacmasin
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   WiFi.begin(cfg.ssid, cfg.pass);
@@ -397,9 +351,6 @@ void setup() {
   }
 
   wifiBaslat();
-  if (!espnowBaslat()) Serial.println(F("[ESP-NOW] baslatilamadi!"));
-  else Serial.printf("[ESP-NOW] hazir. Kendi MAC: %s\n", WiFi.macAddress().c_str());
-  if (!cfg.nodeMacVar) Serial.println(F("[UYARI] NodeMCU MAC'i ayarlanmamis, her cihazdan paket kabul edilir ('nodemcu <MAC>')."));
   if (!otaMumkun) Serial.println(F("[UYARI] Flash 1MB degil: OTA kapali, sadece kabloyla yuklenir."));
   goster();
   tOta = millis();
@@ -424,20 +375,6 @@ void loop() {
     wifiYokBaslangic = 0;
   }
 
-  // NodeMCU'dan uzun suredir paket gelmiyorsa radyoyu toparla
-  if (false && cfg.nodeMacVar && WiFi.status() == WL_CONNECTED) {   // ESP-NOW sessizlik bekcisi: kablo yolunda kapali
-    unsigned long ref = toplamPaket ? sonPaketMs : 0;
-    unsigned long sessiz = now - ref;
-    if (sessiz > SESSIZ_RESTART_MS) {
-      Serial.println(F("[ESP-NOW] 30 dk paket yok, yeniden baslatiliyor")); delay(200); ESP.restart();
-    } else if (sessiz > SESSIZ_YENILE_MS && now - tYenile > SESSIZ_YENILE_MS) {
-      tYenile = now;
-      Serial.println(F("[ESP-NOW] 10 dk paket yok, ESP-NOW yeniden kuruluyor"));
-      esp_now_deinit();
-      if (!espnowBaslat()) Serial.println(F("[ESP-NOW] baslatilamadi!"));
-    }
-  }
-
   // OTA zamanlama
   if (otaIstek) {
     otaIstek = false;
@@ -454,9 +391,9 @@ void loop() {
   if (now - tDurum > DURUM_MS) {
     tDurum = now;
     String yas = toplamPaket ? String((now - sonPaketMs) / 1000) + " sn once" : String("hic paket yok");
-    Serial.printf("[DURUM] WiFi=%s RSSI=%d kanal=%d heap=%u paket=%u red=%u son=%s\n",
+    Serial.printf("[DURUM] WiFi=%s RSSI=%d kanal=%d heap=%u paket=%u son=%s\n",
                   WiFi.status() == WL_CONNECTED ? "ok" : "YOK", WiFi.RSSI(), WiFi.channel(),
-                  ESP.getFreeHeap(), (unsigned)toplamPaket, (unsigned)reddedilen, yas.c_str());
+                  ESP.getFreeHeap(), (unsigned)toplamPaket, yas.c_str());
   }
   delay(2);
 }

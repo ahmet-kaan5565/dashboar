@@ -6,7 +6,7 @@
  *   - Pot ile LED serit parlakligi (D7 -> MOSFET modulu, 1 kHz PWM, gamma), gazda LED yanip soner
  *   - Pasif buzzer alarmi (non-blocking)
  *   - WiFi (non-blocking, ustel geri cekilmeli yeniden baglanma) + NTP saat (TR = UTC+3)
- *   - ESP-NOW ile ESP-01 gateway'e paket yollar (periyodik 60 sn + gaz alarmi aninda, ACK gelene kadar tekrar)
+ *   - Kablolu seri hatla (D3/D4, 9600) ESP-01 gateway'e paket yollar (periyodik 60 sn + gaz alarmi aninda, ACK gelene kadar tekrar)
  *   - INTERNETTEN KENDINI GUNCELLER (OTA): GitHub'daki json'da yeni surum varsa .bin'i indirir
  *   - WiFi bilgisi ve ESP-01 MAC'i KODDA DEGIL, cihazin flash'inda (repo public!). Seri'den girilir.
  *   - WiFi/ESP-01 yokken de gaz alarmi yerel olarak (ekran + buzzer + LED) calisir.
@@ -18,8 +18,8 @@
  *                 "LiquidCrystal I2C" (Frank de Brabander). Baska kutuphane gerekmez.
  *
  * Seri Monitor (115200, Newline) komutlari:
- *   yardim | durum | mac | ssid <ad> | sifre <sifre> | esp01 <AA:BB:CC:DD:EE:FF> | kaydet | ota | gaztest | sifirla
- *   Ilk kurulum:  ssid EvWifi  ->  sifre ....  ->  esp01 <ESP-01'in MAC'i>  ->  kaydet
+ *   yardim | durum | mac | ssid <ad> | sifre <sifre> | kaydet | ota | gaztest | sifirla
+ *   Ilk kurulum:  ssid EvWifi  ->  sifre ....  ->  kaydet
  *
  * OTA yayinlama:
  *   1) FW_VERSION'i artir, Sketch > "Export Compiled Binary".
@@ -40,7 +40,6 @@
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <DHT.h>
-#include <espnow.h>
 #include <SoftwareSerial.h>
 #include <time.h>
 
@@ -55,7 +54,6 @@
 
 // ESP-01'e veri yolu: KABLO (seri hat) ya da ESP-NOW (radyo). ESP-NOW kararsiz kaldigi icin kablo varsayilan.
 //   D3 (TX) -> ESP-01 RX     |     ESP-01 TX -> D4 (RX)     |     GND - GND
-#define ESPNOW_AKTIF    0     // 1 = eski radyo yolu (ESP-NOW), 0 = kablo
 #define KABLO_RX        D4
 #define KABLO_TX        D3
 #define KABLO_BAUD      9600  // ESP-01'deki SERI_BAUD ile ayni olmali (yazilim seri en fazla ~19200 guvenli)
@@ -110,8 +108,8 @@ struct Cfg {
   uint32_t magic;
   char     ssid[33];
   char     pass[64];
-  uint8_t  espVar;
-  uint8_t  espMac[6];
+  uint8_t  espVar;      // KULLANILMIYOR (eski ESP-NOW); EEPROM duzeni bozulmasin diye duruyor
+  uint8_t  espMac[6];   // KULLANILMIYOR
 };
 const uint32_t CFG_MAGIC = 0x504E4D43;   // "PNMC"
 Cfg  cfg;
@@ -126,7 +124,7 @@ float sicaklik = 0, nem = 0;
 bool  dhtVar = false;
 unsigned long t_dhtGecerli = 0;
 
-bool gazAlarm = false, wifiAcik = false, espHazir = false;
+bool gazAlarm = false, wifiAcik = false;
 int  tetikSayac = 0, temizSayac = 0, alarmAdim = 0;
 int  sonPot = -100;
 float potFiltre = 0;
@@ -139,13 +137,11 @@ bool otaIlkYapildi = false, otaIstek = false;
 
 // ESP-NOW gonderim durumu
 volatile bool    ackGeldi = false;
-volatile bool    inflight = false;   // gonderildi, callback bekleniyor
 volatile uint8_t sonDurum = 0;       // 0 = henuz yok, 1 = ACK alindi, 2 = ulasmadi
 struct Gonderim { bool aktif; uint8_t tur; uint8_t gaz; uint16_t sayac; uint16_t deneme; unsigned long son; } gnd = {false, 0, 0, 0, 0, 0};
 uint16_t paketSayac = 0;
 bool isinmaBitti = false;            // MQ isinmasi (millis tasmasindan etkilenmesin diye bayrak)
 bool lcdSaglam = true;
-unsigned long t_espDene = 0;
 
 String satir;
 
@@ -167,8 +163,6 @@ bool macOku(const String& s, uint8_t* out) {
 }
 
 // Veri yolu hazir mi? Kablo icin WiFi gerekmez, ESP-NOW icin gerekir.
-bool linkVar()    { return ESPNOW_AKTIF ? (cfg.espVar != 0) : true; }
-bool kabloHazir() { return ESPNOW_AKTIF ? (espHazir && wifiAcik) : true; }
 
 bool saatHazir() { return time(nullptr) > 1700000000; }
 bool dhtTaze() { return dhtVar && (millis() - t_dhtGecerli < VERI_ESKI_MS); }
@@ -269,31 +263,6 @@ void alarmBuzzer(unsigned long simdi) {
   }
 }
 
-// ---------------- ESP-NOW ----------------
-// SDK gorevinde calisir: sadece bayrak koy.
-void onGonderildi(uint8_t* mac, uint8_t durum) {
-  if (!inflight) return;          // eski/gecikmis callback'i yoksay
-  inflight = false;
-  if (durum == 0) ackGeldi = true;
-}
-
-void espnowKur() {
-  if (!ESPNOW_AKTIF || !cfg.espVar) { espHazir = false; return; }
-  if (espHazir) { esp_now_deinit(); espHazir = false; }
-  if (esp_now_init() != 0) { DBG("[ESP-NOW] baslatilamadi\n"); return; }
-  esp_now_set_self_role(ESP_NOW_ROLE_CONTROLLER);
-  esp_now_register_send_cb(onGonderildi);
-  uint8_t kanal = (WiFi.status() == WL_CONNECTED) ? WiFi.channel() : 1;
-  esp_now_del_peer(cfg.espMac);
-  if (esp_now_add_peer(cfg.espMac, ESP_NOW_ROLE_SLAVE, kanal, NULL, 0) != 0) {
-    DBG("[ESP-NOW] peer eklenemedi\n");
-    esp_now_deinit();
-    return;
-  }
-  espHazir = true;
-  DBG("[ESP-NOW] hazir, hedef %s, kanal %u\n", macStr(cfg.espMac).c_str(), kanal);
-}
-
 // Kablo cercevesi (duz yazi, bir satir):  $P,tur,sic*10,nem*10,gaz,calisma,sayac*HH
 //   HH = '$' ile '*' arasindaki karakterlerin XOR'u (16'lik). -999 gecersiz olcum -> -9990.
 uint8_t xorSum(const char* b, int n) { uint8_t x = 0; for (int i = 0; i < n; i++) x ^= (uint8_t)b[i]; return x; }
@@ -305,7 +274,6 @@ void kabloGonder(const Paket& p) {
   int n = snprintf(b, sizeof b, "P,%u,%d,%d,%u,%lu,%u", p.tur, s10, n10, p.gaz, (unsigned long)p.calisma, p.sayac);
   if (n <= 0 || n >= (int)sizeof b) return;
   kablo.printf("$%s*%02X\n", b, xorSum(b, n));
-  inflight = false;                      // kablo geri cagri vermez, onay $A satiriyla gelir
 }
 
 // ESP-01'den gelen onay:  $A,sayac*HH
@@ -350,18 +318,12 @@ void paketGonder() {
   p.gaz      = gnd.gaz;            // istek anindaki deger (tekrarlarda degismez)
   p.calisma  = millis() / 1000;
   p.sayac    = gnd.sayac;
-#if ESPNOW_AKTIF
-  inflight = true;
-  if (esp_now_send(cfg.espMac, (uint8_t*)&p, sizeof p) != 0) inflight = false;
-#else
   kabloGonder(p);
-#endif
 }
 
 // Yeni bir mantiksal paket iste. Aktif alarmin bekleyen paketi periyodik paketle ezilmez;
 // alarm bitis paketi (tur 0, gaz 0) bekleyen alarm paketinin yerine gecer.
 void gonderIstek(uint8_t tur) {
-  if (!linkVar()) return;
   if (gnd.aktif && gnd.tur == 1 && tur == 0 && gazAlarm) return;
   gnd.aktif = true;
   gnd.tur = tur;
@@ -370,7 +332,6 @@ void gonderIstek(uint8_t tur) {
   gnd.deneme = 0;
   gnd.son = 0;
   ackGeldi = false;
-  inflight = false;
 }
 
 // Periyodik paket: en fazla DENEME_PERIYODIK deneme. ALARM paketi: ACK gelene kadar
@@ -386,11 +347,6 @@ void gonderIsle(unsigned long simdi) {
     return;
   }
   bool alarmPaketi = (gnd.tur == 1);
-  if (!kabloHazir()) {
-    if (!alarmPaketi) { gnd.aktif = false; sonDurum = 2; }
-    return;
-  }
-  if (inflight && simdi - gnd.son < 100) return;                 // callback'i bekle
   unsigned long aralik = (alarmPaketi && gnd.deneme >= DENEME_ALARM) ? 5000UL : TEKRAR_MS;
   if (gnd.deneme > 0 && simdi - gnd.son < aralik) return;
   if (!alarmPaketi && gnd.deneme >= DENEME_PERIYODIK) {
@@ -423,7 +379,7 @@ void ekranGuncelle() {
     snprintf(line0, sizeof line0, "--:-- --/-- %s", wifiKar);
   }
   // E = ESP-01'e ACK alindi, ! = son paket ulasmadi, - = ESP-01 ayarsiz/henuz yok
-  char esp = !linkVar() ? '-' : (sonDurum == 1 ? 'E' : (sonDurum == 2 ? '!' : '-'));
+  char esp = (sonDurum == 1 ? 'E' : (sonDurum == 2 ? '!' : '-'));
   char sic[12], nm[8];
   if (dhtTaze()) { snprintf(sic, sizeof sic, "%.1fC", sicaklik); snprintf(nm, sizeof nm, "%d%%", (int)nem); }
   else        { snprintf(sic, sizeof sic, "--.-C"); snprintf(nm, sizeof nm, "--%%"); }
@@ -483,7 +439,7 @@ void otaIlerleme(int cur, int total) {
   }
 }
 
-void otaKontrolIc() {
+void otaKontrol() {
   if (WiFi.status() != WL_CONNECTED) { DBG("[OTA] WiFi yok\n"); return; }
   if (gazAlarm || tetikSayac > 0) { DBG("[OTA] gaz alarmi/tetik var, ertelendi\n"); return; }
   if (ESP.getMaxFreeBlockSize() < 18000) { DBG("[OTA] heap parcali (%u), atlandi\n", ESP.getMaxFreeBlockSize()); return; }
@@ -520,7 +476,6 @@ void otaKontrolIc() {
   noTone(BUZZER_PIN);
   lcdYaz(0, "GUNCELLENIYOR..");
   lcdYaz(1, "% 0");
-  if (espHazir) { esp_now_deinit(); espHazir = false; }   // RAM bosalt
 
   BearSSL::WiFiClientSecure client;
   client.setInsecure();
@@ -534,23 +489,11 @@ void otaKontrolIc() {
   lcdYaz(0, r == HTTP_UPDATE_FAILED ? "Guncelleme HATA" : "Guncelleme yok");
   t_lcdKontrol = millis();
   sonPot = -100;                           // LED pota gore yeniden yazilsin
-  espnowKur();
   t_ekran = 0;                             // ekran hemen yenilensin
 }
 
-// HTTPS kontrolunden sonra ESP-NOW radyosu bozulabiliyor ('!' sorunu): her kontrolden sonra yeniden kur.
-void otaKontrol() {
-  otaKontrolIc();
-  if (ESPNOW_AKTIF && cfg.espVar && wifiAcik) {
-    inflight = false;
-    espnowKur();
-    DBG("[ESP-NOW] OTA kontrolu sonrasi yeniden kuruldu\n");
-  }
-}
-
-// ---------------- seri komutlar ----------------
 void yardim() {
-  Serial.println(F("Komutlar: yardim | durum | mac | ekran | ssid <ad> | sifre <sifre> | esp01 <MAC> | kaydet | ota | gaztest | sifirla"));
+  Serial.println(F("Komutlar: yardim | durum | mac | ekran | ssid <ad> | sifre <sifre> | kaydet | ota | gaztest | sifirla"));
 }
 
 void durum() {
@@ -560,10 +503,9 @@ void durum() {
   Serial.printf("WiFi        : %s", wifiAcik ? "bagli" : "BAGLI DEGIL");
   if (wifiAcik) Serial.printf("  IP %s  RSSI %d  kanal %d", WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
   Serial.println();
-  Serial.printf("ESP-01 MAC  : %s\n", cfg.espVar ? macStr(cfg.espMac).c_str() : "(ayarsiz)");
-  Serial.printf("ESP-01 yolu  : %s\n", ESPNOW_AKTIF ? "ESP-NOW (radyo)" : "KABLO (D3 TX, D4 RX)");
+  Serial.println("ESP-01 yolu  : KABLO (D3 TX, D4 RX)");
   Serial.printf("Kablo rx     : bayt %lu satir %lu ack_ok %lu ack_kotu %lu\n", kBayt, kSatir, kAckOk, kAckKotu);
-  Serial.printf("ESP-NOW     : %s, son durum %s\n", espHazir ? "hazir" : "kapali",
+  Serial.printf("ESP-01 durum : %s\n",
                 sonDurum == 1 ? "ACK alindi" : (sonDurum == 2 ? "ULASMADI" : "henuz paket yok"));
   Serial.printf("Kendi MAC   : %s\n", WiFi.macAddress().c_str());
   Serial.printf("Sicaklik/Nem: %s\n", dhtTaze() ? (String(sicaklik, 1) + " C, %" + String(nem, 0)).c_str() : "okunamadi");
@@ -596,11 +538,6 @@ void komut(String s) {
   } else if (k == "sifre") {
     if (arg.length() > 63) { Serial.println("HATA: sifre en fazla 63 karakter"); return; }
     strlcpy(cfg.pass, arg.c_str(), sizeof cfg.pass);
-    Serial.println("tamam, 'kaydet' yaz");
-  } else if (k == "esp01") {
-    if (arg == "-" || arg == "yok") { cfg.espVar = 0; Serial.println("ESP-01 hedefi silindi, 'kaydet' yaz"); return; }
-    if (!macOku(arg, cfg.espMac)) { Serial.println("HATA: bicim AA:BB:CC:DD:EE:FF"); return; }
-    cfg.espVar = 1;
     Serial.println("tamam, 'kaydet' yaz");
   } else if (k == "kaydet") {
     cfgKaydet();
@@ -643,7 +580,7 @@ void wifiBaslat() {
     WiFi.begin(cfg.ssid, cfg.pass);
     DBG("[WiFi] baglaniyor: %s\n", cfg.ssid);
   } else {
-    DBG("[WiFi] ayar yok, cevrimdisi mod. Seri'den: ssid, sifre, esp01, kaydet\n");
+    DBG("[WiFi] ayar yok, cevrimdisi mod. Seri'den: ssid, sifre, kaydet\n");
   }
   t_wifiDene = millis();
   wifiBackoff = 10000;
@@ -655,11 +592,10 @@ void wifiIsle(unsigned long simdi) {
     wifiAcik = bagli;
     if (bagli) {
       wifiBackoff = 10000;
-      WiFi.setSleepMode(WIFI_NONE_SLEEP);   // modem uykusunda ESP-NOW ACK'leri kacabiliyor
+      WiFi.setSleepMode(WIFI_NONE_SLEEP);
       WiFi.setOutputPower(WIFI_GUC_DBM);
       configTime(3 * 3600, 0, "pool.ntp.org", "time.google.com", "time.windows.com");   // TR = UTC+3
       DBG("[WiFi] baglandi: IP %s kanal %d RSSI %d\n", WiFi.localIP().toString().c_str(), WiFi.channel(), WiFi.RSSI());
-      espnowKur();
       if (gazAlarm) gonderIstek(1);          // alarm surerken baglandiysa hemen bildir
     } else {
       DBG("[WiFi] baglanti koptu\n");
@@ -753,16 +689,11 @@ void loop() {
   }
 
   // ESP-01'e periyodik paket + tekrar mantigi
-  if (kabloHazir() && simdi - t_periyodik >= PERIYODIK_MS) {
+  if (simdi - t_periyodik >= PERIYODIK_MS) {
     t_periyodik = simdi;
     gonderIstek(0);
   }
   gonderIsle(simdi);
-  if (ESPNOW_AKTIF && cfg.espVar && wifiAcik && !espHazir && simdi - t_espDene >= 10000UL) {   // kurulamadiysa tekrar dene
-    t_espDene = simdi;
-    espnowKur();
-  }
-
   // LCD saglik kontrolu: yanit yoksa hemen, yoksa 3 dk'da bir reinit
   if (simdi - t_lcdKontrol >= LCD_KONTROL_SURE) {
     t_lcdKontrol = simdi;
