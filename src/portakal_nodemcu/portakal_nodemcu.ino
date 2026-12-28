@@ -74,6 +74,8 @@
 #define POT_SURE          25UL
 #define LCD_KONTROL_SURE  5000UL
 #define LCD_REINIT_SURE   600000UL     // 10 dk (sadece sigorta; ekran bozulmadikca yeniden baslatma gorunur titreme yapar)
+#define GECE_BASLA        2     // gece modu: ekran isigi 02:00'de kapanir
+#define GECE_BITIS        7     // 07:00'de geri acilir
 #define POT_OLU_BOLGE     12
 #define WIFI_GUC_DBM      17.0f     // 10 dBm ESP-NOW paketini ESP-01'e ulastiramiyordu; 20.5 max
 
@@ -189,6 +191,21 @@ void cfgKaydet() {
 }
 
 // ---------------- LCD ----------------
+// Gece modu: saat biliniyorsa ve gaz alarmi yoksa GECE_BASLA..GECE_BITIS arasi arka isik kapali.
+bool geceModu() {
+  if (gazAlarm || !saatHazir()) return false;
+  time_t t = time(nullptr);
+  struct tm z;
+  localtime_r(&t, &z);
+  return z.tm_hour >= GECE_BASLA && z.tm_hour < GECE_BITIS;
+}
+
+void isikAyarla() {
+  if (!lcd) return;
+  if (geceModu()) lcd->noBacklight();
+  else            lcd->backlight();
+}
+
 bool lcdVarMi() {
   Wire.beginTransmission(lcdAdres);
   return Wire.endTransmission() == 0;
@@ -218,7 +235,7 @@ void lcdReinit() {
   lcd = new LiquidCrystal_I2C(lcdAdres, 16, 2);
   lcd->init();
   delay(20);
-  lcd->backlight();   // arka isik her zaman acik
+  isikAyarla();       // gece modunda kapali, diger zamanlarda acik
   t_ekran = 0;        // yeniden baslatma ekrani siler; yazi ayni turda geri gelsin
 }
 
@@ -363,6 +380,7 @@ void gonderIsle(unsigned long simdi) {
 
 // ---------------- Ekran ----------------
 void ekranGuncelle() {
+  isikAyarla();      // alarmda isik hemen acilir
   if (gazAlarm) {
     lcdYaz(0, "!!GAZ UYARISI!!");
     lcdYaz(1, " DIKKAT DIKKAT ");
