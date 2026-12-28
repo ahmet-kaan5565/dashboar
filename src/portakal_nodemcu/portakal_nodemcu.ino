@@ -18,7 +18,7 @@
  *                 "LiquidCrystal I2C" (Frank de Brabander). Baska kutuphane gerekmez.
  *
  * Seri Monitor (115200, Newline) komutlari:
- *   yardim | durum | mac | ssid <ad> | sifre <sifre> | kaydet | ota | gaztest | sifirla
+ *   yardim | durum | mac | yilbasi | ssid <ad> | sifre <sifre> | kaydet | ota | gaztest | sifirla
  *   Ilk kurulum:  ssid EvWifi  ->  sifre ....  ->  kaydet
  *
  * OTA yayinlama:
@@ -47,6 +47,7 @@
 #ifndef FW_VERSION
 #define FW_VERSION      1     // GitHub Actions derlerken -DFW_VERSION=<kosu no> verir; elle derlersen burayi artir
 #endif
+#define SURUM_AD        "16.5"   // yalnizca ekranda gorunen ad; OTA FW_VERSION ile kiyaslar
 #define DEBUG           1     // 0 = seri ayrintilari kapali
 #define OTA_JSON_URL    "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/main/firmware/portakal_nodemcu.json"
 #define OTA_URL_ONEKI   "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/"
@@ -77,6 +78,8 @@
 #define GECE_BASLA        2     // gece modu: ekran isigi 02:00'de kapanir
 #define GECE_BITIS        7     // 07:00'de geri acilir
 #define POT_OLU_BOLGE     12
+#define SOV_SURE          60000UL     // yilbasi sovu suresi
+#define LED_NEFES_MS      3000UL      // LED'in bir yumusak yanip sonme turu
 #define WIFI_GUC_DBM      17.0f     // 10 dBm ESP-NOW paketini ESP-01'e ulastiramiyordu; 20.5 max
 
 #define PERIYODIK_MS      60000UL     // ESP-01'e periyodik paket
@@ -145,6 +148,17 @@ uint16_t paketSayac = 0;
 bool isinmaBitti = false;            // MQ isinmasi (millis tasmasindan etkilenmesin diye bayrak)
 bool lcdSaglam = true;
 
+// yilbasi sovu
+bool sovAktif = false, sovYapildi = false;
+unsigned long t_sov = 0, t_nota = 0, notaSure = 0;
+int  notaNo = 0;
+// Jingle Bells nakarati (Hz, ms)
+const uint16_t NOTA[][2] = {
+  {659,250},{659,250},{659,500}, {659,250},{659,250},{659,500},
+  {659,250},{784,250},{523,375},{587,125},{659,1000},
+};
+const int NOTA_SAYISI = sizeof(NOTA) / sizeof(NOTA[0]);
+
 String satir;
 
 SoftwareSerial kablo;   // 'link' adi sistem fonksiyonuyla cakisir; pinler setup'ta begin() ile verilir
@@ -193,7 +207,7 @@ void cfgKaydet() {
 // ---------------- LCD ----------------
 // Gece modu: saat biliniyorsa ve gaz alarmi yoksa GECE_BASLA..GECE_BITIS arasi arka isik kapali.
 bool geceModu() {
-  if (gazAlarm || !saatHazir()) return false;
+  if (gazAlarm || sovAktif || !saatHazir()) return false;
   time_t t = time(nullptr);
   struct tm z;
   localtime_r(&t, &z);
@@ -378,12 +392,63 @@ void gonderIsle(unsigned long simdi) {
   if (alarmPaketi && gnd.deneme == DENEME_ALARM) { sonDurum = 2; DBG("[KABLO] ALARM paketi henuz ulasmadi, denemeye devam\n"); }
 }
 
+// ---------------- Yilbasi ----------------
+void sovBaslat() {
+  if (gazAlarm) return;
+  sovAktif = true;
+  t_sov = millis();
+  notaNo = 0; notaSure = 0;
+  t_ekran = 0;                 // ekran hemen yenilensin
+}
+
+void sovBitir() {
+  sovAktif = false;
+  if (!gazAlarm) noTone(BUZZER_PIN);
+  sonPot = -100;               // LED pota gore yeniden yazilsin
+  t_ekran = 0;
+}
+
+// 1 Ocak 00:00'da bir kez baslar; non-blocking melodi. Gaz alarmi sovu keser.
+void sovIsle(unsigned long simdi) {
+  if (saatHazir()) {
+    time_t t = time(nullptr);
+    struct tm z;
+    localtime_r(&t, &z);
+    bool geceYarisi = (z.tm_mon == 0 && z.tm_mday == 1 && z.tm_hour == 0 && z.tm_min == 0);
+    if (!geceYarisi) sovYapildi = false;
+    else if (!sovYapildi && !gazAlarm) { sovYapildi = true; sovBaslat(); }
+  }
+  if (!sovAktif) return;
+  simdi = millis();            // komutla baslatildiysa loop'taki zaman eski olabilir (tasma olmasin)
+  if (gazAlarm || simdi - t_sov >= SOV_SURE) { sovBitir(); return; }
+  if (simdi - t_nota >= notaSure) {
+    t_nota = simdi;
+    if (notaNo >= NOTA_SAYISI) { notaNo = 0; notaSure = 800; noTone(BUZZER_PIN); return; }
+    tone(BUZZER_PIN, NOTA[notaNo][0], NOTA[notaNo][1] * 9 / 10);
+    notaSure = NOTA[notaNo][1];
+    notaNo++;
+  }
+}
+
 // ---------------- Ekran ----------------
 void ekranGuncelle() {
   isikAyarla();      // alarmda isik hemen acilir
   if (gazAlarm) {
     lcdYaz(0, "!!GAZ UYARISI!!");
     lcdYaz(1, " DIKKAT DIKKAT ");
+    return;
+  }
+  if (sovAktif) {
+    char yil[17] = "   YENI YIL";
+    if (saatHazir()) {
+      time_t t = time(nullptr);
+      struct tm z;
+      localtime_r(&t, &z);
+      // test (yilbasi komutu) yil icinde yapilirsa gelen yili yaz
+      snprintf(yil, sizeof yil, "      %d", z.tm_year + 1900 + (z.tm_mon > 0 ? 1 : 0));
+    }
+    lcdYaz(0, "  MUTLU YILLAR");
+    lcdYaz(1, String(yil));
     return;
   }
   char line0[17], line1[17];
@@ -395,6 +460,15 @@ void ekranGuncelle() {
     snprintf(line0, sizeof line0, "%02d:%02d %02d/%02d %s", z.tm_hour, z.tm_min, z.tm_mday, z.tm_mon + 1, wifiKar);
   } else {
     snprintf(line0, sizeof line0, "--:-- --/-- %s", wifiKar);
+  }
+  if (saatHazir()) {          // 31 Aralik: ust satirda geri sayim
+    time_t t = time(nullptr);
+    struct tm z;
+    localtime_r(&t, &z);
+    if (z.tm_mon == 11 && z.tm_mday == 31) {
+      long kalan = 86400L - (z.tm_hour * 3600L + z.tm_min * 60L + z.tm_sec);
+      snprintf(line0, sizeof line0, "YilBasi %02d:%02d:%02d", (int)(kalan / 3600), (int)(kalan / 60 % 60), (int)(kalan % 60));
+    }
   }
   // E = ESP-01'e ACK alindi, ! = son paket ulasmadi, - = ESP-01 ayarsiz/henuz yok
   char esp = (sonDurum == 1 ? 'E' : (sonDurum == 2 ? '!' : '-'));
@@ -459,6 +533,7 @@ void otaIlerleme(int cur, int total) {
 
 void otaKontrol() {
   if (WiFi.status() != WL_CONNECTED) { DBG("[OTA] WiFi yok\n"); return; }
+  if (sovAktif) return;   // sov sirasinda guncelleme yapma
   if (gazAlarm || tetikSayac > 0) { DBG("[OTA] gaz alarmi/tetik var, ertelendi\n"); return; }
   if (ESP.getMaxFreeBlockSize() < 18000) { DBG("[OTA] heap parcali (%u), atlandi\n", ESP.getMaxFreeBlockSize()); return; }
 
@@ -511,7 +586,7 @@ void otaKontrol() {
 }
 
 void yardim() {
-  Serial.println(F("Komutlar: yardim | durum | mac | ekran | ssid <ad> | sifre <sifre> | kaydet | ota | gaztest | sifirla"));
+  Serial.println(F("Komutlar: yardim | durum | mac | ekran | yilbasi | ssid <ad> | sifre <sifre> | kaydet | ota | gaztest | sifirla"));
 }
 
 void durum() {
@@ -548,6 +623,10 @@ void komut(String s) {
     lcdReinit(); lcdSaglam = lcdVarMi();
     lcdYaz(0, "EKRAN TESTI"); lcdYaz(1, "adres 0x" + String(lcdAdres, HEX));
     Serial.printf("[LCD] adres 0x%02X, yanit %s\n", lcdAdres, lcdSaglam ? "VAR" : "YOK");
+  }
+  else if (k == "yilbasi") {
+    sovBaslat();
+    Serial.println(sovAktif ? "Yilbasi sovu (60 sn)" : "Gaz alarmi var, sov acilmadi");
   }
   else if (k == "ssid") {
     if (!arg.length() || arg.length() > 32) { Serial.println("HATA: ssid 1-32 karakter"); return; }
@@ -651,7 +730,7 @@ void setup() {
   dht.begin();
   kablo.begin(KABLO_BAUD, SWSERIAL_8N1, KABLO_RX, KABLO_TX, false, 128);   // 128 bayt alma tamponu
 
-  lcdYaz(0, "PORTAKAL v3");
+  lcdYaz(0, "v" SURUM_AD " Yilbasi");
   lcdYaz(1, "fw " + String(FW_VERSION));
   bipBasari();
   delay(1200);
@@ -673,11 +752,17 @@ void loop() {
   // Gaz sensoru + buzzer
   gazIsle(simdi);
 
-  // Pot -> LED (alarmda LED yanip soner)
+  sovIsle(simdi);
+
+  // Pot -> LED (alarmda LED yanip soner, sovda yumusak nefes alir)
   if (simdi - t_pot >= POT_SURE) {
     t_pot = simdi;
     if (gazAlarm) {
       analogWrite(LED_PIN, ((simdi / 250) % 2) ? 1023 : 0);
+    } else if (sovAktif) {
+      unsigned long f = millis() % LED_NEFES_MS, yari = LED_NEFES_MS / 2;
+      long v = (long)((f < yari ? f : LED_NEFES_MS - f) * 1023UL / yari);   // ucgen dalga
+      analogWrite(LED_PIN, (int)(v * v / 1023));
     } else {
       potFiltre += (analogRead(POT_PIN) - potFiltre) * 0.35f;
       int p = (int)(potFiltre + 0.5f);
