@@ -78,7 +78,7 @@
 #define GECE_BASLA        2     // gece modu: ekran isigi 02:00'de kapanir
 #define GECE_BITIS        7     // 07:00'de geri acilir
 #define POT_OLU_BOLGE     12
-#define SOV_SURE          60000UL     // yilbasi sovu suresi
+#define SOV_SURE          65000UL     // yilbasi sovu suresi (sarki iki tur)
 #define LED_NEFES_MS      3000UL      // LED'in bir yumusak yanip sonme turu
 #define WIFI_GUC_DBM      17.0f     // 10 dBm ESP-NOW paketini ESP-01'e ulastiramiyordu; 20.5 max
 
@@ -152,10 +152,42 @@ bool lcdSaglam = true;
 bool sovAktif = false, sovYapildi = false;
 unsigned long t_sov = 0, t_nota = 0, notaSure = 0;
 int  notaNo = 0;
-// Jingle Bells nakarati (Hz, ms)
+// Jingle Bells: kita + nakarat (Hz, ms); her satir bir olcu (1 sn)
 const uint16_t NOTA[][2] = {
-  {659,250},{659,250},{659,500}, {659,250},{659,250},{659,500},
-  {659,250},{784,250},{523,375},{587,125},{659,1000},
+  // kita
+  {392,250}, {659,250}, {587,250}, {523,250},
+  {392,750}, {392,125}, {392,125},
+  {392,250}, {659,250}, {587,250}, {523,250},
+  {440,1000},
+  {440,250}, {698,250}, {659,250}, {587,250},
+  {494,1000},
+  {784,250}, {784,250}, {698,250}, {587,250},
+  {659,1000},
+  {392,250}, {659,250}, {587,250}, {523,250},
+  {392,1000},
+  {392,250}, {659,250}, {587,250}, {523,250},
+  {440,1000},
+  {440,250}, {698,250}, {659,250}, {587,250},
+  {784,250}, {784,250}, {784,250}, {784,250},
+  {880,250}, {784,250}, {698,250}, {587,250},
+  {523,1000},
+  // nakarat
+  {659,250}, {659,250}, {659,500},
+  {659,250}, {659,250}, {659,500},
+  {659,250}, {784,250}, {523,375}, {587,125},
+  {659,1000},
+  {698,250}, {698,250}, {698,375}, {698,125},
+  {698,250}, {659,250}, {659,250}, {659,125}, {659,125},
+  {659,250}, {587,250}, {587,250}, {659,250},
+  {587,500}, {784,500},
+  {659,250}, {659,250}, {659,500},
+  {659,250}, {659,250}, {659,500},
+  {659,250}, {784,250}, {523,375}, {587,125},
+  {659,1000},
+  {698,250}, {698,250}, {698,375}, {698,125},
+  {698,250}, {659,250}, {659,250}, {659,125}, {659,125},
+  {784,250}, {784,250}, {698,250}, {587,250},
+  {523,1000},
 };
 const int NOTA_SAYISI = sizeof(NOTA) / sizeof(NOTA[0]);
 
@@ -397,7 +429,7 @@ void sovBaslat() {
   if (gazAlarm) return;
   sovAktif = true;
   t_sov = millis();
-  notaNo = 0; notaSure = 0;
+  notaNo = 0; notaSure = 0; t_nota = millis();
   t_ekran = 0;                 // ekran hemen yenilensin
 }
 
@@ -422,7 +454,7 @@ void sovIsle(unsigned long simdi) {
   simdi = millis();            // komutla baslatildiysa loop'taki zaman eski olabilir (tasma olmasin)
   if (gazAlarm || simdi - t_sov >= SOV_SURE) { sovBitir(); return; }
   if (simdi - t_nota >= notaSure) {
-    t_nota = simdi;
+    t_nota += notaSure;       // gecikme birikmesin, sarkinin sonu kesilmesin
     if (notaNo >= NOTA_SAYISI) { notaNo = 0; notaSure = 800; noTone(BUZZER_PIN); return; }
     tone(BUZZER_PIN, NOTA[notaNo][0], NOTA[notaNo][1] * 9 / 10);
     notaSure = NOTA[notaNo][1];
@@ -626,7 +658,7 @@ void komut(String s) {
   }
   else if (k == "yilbasi") {
     sovBaslat();
-    Serial.println(sovAktif ? "Yilbasi sovu (60 sn)" : "Gaz alarmi var, sov acilmadi");
+    Serial.println(sovAktif ? "Yilbasi sovu (65 sn)" : "Gaz alarmi var, sov acilmadi");
   }
   else if (k == "ssid") {
     if (!arg.length() || arg.length() > 32) { Serial.println("HATA: ssid 1-32 karakter"); return; }
