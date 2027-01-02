@@ -1,5 +1,5 @@
 /*
- * PORTAKAL v3 - NodeMCU (ESP8266) ev hava istasyonu + gaz alarmi
+ * PORTAKAL - NodeMCU (ESP8266) ev hava istasyonu + gaz alarmi
  *
  * Yaptiklari:
  *   - DHT11 sicaklik/nem, MQ gaz alarmi (isinma + debounce), 16x2 I2C LCD (saat, tarih, T/H, durum)
@@ -39,7 +39,6 @@
 #ifndef FW_VERSION
 #define FW_VERSION      1     // GitHub Actions derlerken -DFW_VERSION=<kosu no> verir; elle derlersen burayi artir
 #endif
-#define SURUM_AD        "17.0"   // yalnizca ekranda gorunen ad; OTA FW_VERSION ile kiyaslar
 #define DEBUG           1     // 0 = seri ayrintilari kapali
 #define OTA_JSON_URL    "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/main/firmware/portakal_nodemcu.json"
 #define OTA_URL_ONEKI   "https://raw.githubusercontent.com/ahmet-kaan5565/dashboar/"
@@ -69,9 +68,12 @@
 #define WIFI_GUC_DBM      17.0f
 
 #define PERIYODIK_MS      60000UL     // Worker'a periyodik paket
-#define TEKRAR_MS         10000UL     // basarisiz olursa 10 sn sonra tekrar dene
+#define TEKRAR_MS         10000UL     // periyodik paket basarisiz olursa 10 sn sonra tekrar dene
+#define ALARM_ILK_MS      3000UL      // alarm paketi ilk 3 deneme araligi (ms)
+#define ALARM_UZUN_MS     30000UL     // alarm paketi 3. denemeden sonraki aralik (ms)
 #define DENEME_PERIYODIK  2
-#define WORKER_TIMEOUT_MS 2500        // HTTPS POST zaman asimi (ms)
+#define DENEME_ALARM_HIZLI 3
+#define WORKER_TIMEOUT_MS 2500        // sunucu yanitini bekleme suresi (ms); TLS el sikismasini sinirlamaz
 #define OTA_ILK_MS        (2UL * 60 * 1000)
 #define OTA_ARALIK_MS     (30UL * 60 * 1000)
 #define VERI_ESKI_MS      (5UL * 60 * 1000)   // DHT 5 dk gecerli okuma vermezse null yollanir
@@ -132,6 +134,7 @@ uint8_t sonDurum = 0;                // 0 = henuz yok, 1 = OK (W), 2 = hata (!)
 unsigned long wOk = 0, wHata = 0;
 int wSonHttp = 0;
 struct Gonderim { bool aktif; uint8_t tur; uint8_t gaz; uint16_t sayac; uint16_t deneme; unsigned long son; } gnd = {false, 0, 0, 0, 0, 0};
+bool bitisBekliyor = false;          // alarm paketi gitmeden gaz biterse bitis (tur=0,gaz=0) siraya alinir
 uint16_t paketSayac = 0;
 bool isinmaBitti = false;            // MQ isinmasi (millis tasmasindan etkilenmesin diye bayrak)
 bool lcdSaglam = true;
@@ -321,12 +324,16 @@ bool workerGonder(uint8_t tur, uint8_t gazVal, uint16_t sayac) {
     strlcpy(sBuf, "null", sizeof sBuf);
     strlcpy(nBuf, "null", sizeof nBuf);
   }
+  // Worker sozlesmesi: i = sayac (0-65535), k = calisma suresi (sn)
   snprintf(body, sizeof body,
-           "{\"c\":\"%s\",\"s\":%s,\"n\":%s,\"g\":%u,\"t\":%u,\"i\":%lu,\"k\":%u}",
-           wcfg.cihaz, sBuf, nBuf, gazVal, tur, (unsigned long)(millis() / 1000), sayac);
+           "{\"c\":\"%s\",\"s\":%s,\"n\":%s,\"g\":%u,\"t\":%u,\"i\":%u,\"k\":%lu}",
+           wcfg.cihaz, sBuf, nBuf, gazVal, tur, sayac, (unsigned long)(millis() / 1000));
 
   String url = String(wcfg.url) + "/api/veri";
   BearSSL::WiFiClientSecure client;
+  // GUVENLIK UYARISI: TLS sertifika dogrulamasi kapali (setInsecure).
+  // X-Anahtar bu baglantida gonderildiginden guvenilmeyen aglarda MITM riski vardir.
+  // ESP8266 3.1.2 icin kok sertifika (TrustAnchor) eklenemedigi surece yalnizca guvenli ev aginda kullanin.
   client.setInsecure();
   HTTPClient http;
   if (!http.begin(client, url)) {
@@ -353,7 +360,11 @@ bool workerGonder(uint8_t tur, uint8_t gazVal, uint16_t sayac) {
 }
 
 void gonderIstek(uint8_t tur) {
-  if (gnd.aktif && gnd.tur == 1 && tur == 0 && gazAlarm) return;
+  if (gnd.aktif && gnd.tur == 1 && tur == 0) {
+    if (!gazAlarm) bitisBekliyor = true;   // alarm paketi HTTP 200 almadan bitis onu ezmesin
+    return;
+  }
+  if (tur == 1) bitisBekliyor = false;     // yeni alarm basladiysa eski bekleyen bitisi temizle
   gnd.aktif = true;
   gnd.tur = tur;
   gnd.gaz = gazAlarm ? 1 : 0;
@@ -370,21 +381,46 @@ void gonderIsle(unsigned long simdi) {
     return;
   }
   bool alarmPaketi = (gnd.tur == 1);
-  if (gnd.deneme > 0 && simdi - gnd.son < TEKRAR_MS) return;
+  unsigned long aralik = alarmPaketi
+      ? ((gnd.deneme < DENEME_ALARM_HIZLI) ? ALARM_ILK_MS : ALARM_UZUN_MS)
+      : TEKRAR_MS;
+  if (gnd.deneme > 0 && simdi - gnd.son < aralik) return;
   if (!alarmPaketi && gnd.deneme >= DENEME_PERIYODIK) {
     gnd.aktif = false;
     sonDurum = 2;
     return;
   }
+  // POST sirasinda bloklamada ses/isik kesilmesin diye gazAlarm varsa surekli tone + LED acik tutulur.
+  bool alarmSesTut = gazAlarm;
+  if (alarmSesTut) {
+    ekranGuncelle();
+    analogWrite(LED_PIN, 1023);
+    tone(BUZZER_PIN, 4000);
+  }
   bool ok = workerGonder(gnd.tur, gnd.gaz, gnd.sayac);
+  if (alarmSesTut) {
+    noTone(BUZZER_PIN);
+    alarmAdim = 0;
+    t_buz = millis() - BUZ_SURE;
+  }
   gnd.deneme++;
   gnd.son = millis();
   if (ok) {
-    gnd.aktif = false;
     sonDurum = 1;
+    if (alarmPaketi && bitisBekliyor) {    // alarm ulasti, simdi siradaki bitis paketini yolla
+      bitisBekliyor = false;
+      gnd.tur = 0;
+      gnd.gaz = 0;
+      gnd.sayac = ++paketSayac;
+      gnd.deneme = 0;
+      gnd.son = 0;
+      gnd.aktif = true;
+    } else {
+      gnd.aktif = false;
+    }
   } else {
     sonDurum = 2;
-    if (alarmPaketi && gnd.deneme >= 3) gnd.aktif = false;   // alarm dongusunu tıkamasin
+    // Alarm paketi (tur == 1) HTTP 200/201 donene kadar dusurulmez (3 sn -> 30 sn aralikla devam eder).
   }
 }
 
@@ -581,7 +617,7 @@ void yardim() {
 }
 
 void durum() {
-  Serial.printf("Surum       : %d (v%s)\n", FW_VERSION, SURUM_AD);
+  Serial.printf("Surum       : fw %d\n", FW_VERSION);
   Serial.printf("WiFi adi    : %s\n", cfg.ssid[0] ? cfg.ssid : "(yok)");
   Serial.printf("WiFi sifre  : %s\n", cfg.pass[0] ? "ayarli" : "(yok)");
   Serial.printf("WiFi        : %s", wifiAcik ? "bagli" : "BAGLI DEGIL");
@@ -729,7 +765,7 @@ void wifiIsle(unsigned long simdi) {
 void setup() {
   Serial.begin(115200);
   delay(100);
-  Serial.printf("\n\n== PORTAKAL v3  fw %d (direct Worker) ==\n", FW_VERSION);
+  Serial.printf("\n\n== PORTAKAL fw %d ==\n", FW_VERSION);
   pinMode(MQ_PIN, INPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   noTone(BUZZER_PIN);
@@ -744,8 +780,8 @@ void setup() {
   lcdBaslat();
   dht.begin();
 
-  lcdYaz(0, "v" SURUM_AD " Worker");
-  lcdYaz(1, "fw " + String(FW_VERSION));
+  lcdYaz(0, "fw " + String(FW_VERSION));
+  lcdYaz(1, "");
   bipBasari();
   delay(1200);
   lcd->clear();
