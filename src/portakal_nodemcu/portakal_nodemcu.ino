@@ -324,10 +324,10 @@ bool workerGonder(uint8_t tur, uint8_t gazVal, uint16_t sayac) {
     strlcpy(sBuf, "null", sizeof sBuf);
     strlcpy(nBuf, "null", sizeof nBuf);
   }
-  // Worker sozlesmesi: i = sayac (0-65535), k = calisma suresi (sn)
+  // Worker sozlesmesi: i = sayac (0-65535), k = calisma suresi (sn), f = yazilim surumu
   snprintf(body, sizeof body,
-           "{\"c\":\"%s\",\"s\":%s,\"n\":%s,\"g\":%u,\"t\":%u,\"i\":%u,\"k\":%lu}",
-           wcfg.cihaz, sBuf, nBuf, gazVal, tur, sayac, (unsigned long)(millis() / 1000));
+           "{\"c\":\"%s\",\"s\":%s,\"n\":%s,\"g\":%u,\"t\":%u,\"i\":%u,\"k\":%lu,\"f\":%d}",
+           wcfg.cihaz, sBuf, nBuf, gazVal, tur, sayac, (unsigned long)(millis() / 1000), FW_VERSION);
 
   String url = String(wcfg.url) + "/api/veri";
   BearSSL::WiFiClientSecure client;
